@@ -918,6 +918,8 @@ struct scmi_telemetry_de {
 	bool tstamp_support;
 	bool fc_support;
 	bool name_support;
+	bool enabled;
+	bool tstamp_enabled;
 	struct scmi_telemetry_de_info *info;
 };
 
