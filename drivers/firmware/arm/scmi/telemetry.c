@@ -603,6 +603,9 @@ static int scmi_telemetry_shmti_scan(struct telemetry_info *ti,
 static inline void scmi_telemetry_uuid_link(struct telemetry_de *tde,
 					    struct telemetry_uuid *uuid);
 
+static int scmi_telemetry_group_config_lookup(struct telemetry_info *ti,
+					      struct scmi_telemetry_group *grp);
+
 static inline
 struct mutex *lock_for_payld(struct mutex *locks, unsigned long offset)
 {
@@ -1252,7 +1255,13 @@ scmi_telemetry_de_groups_init(struct telemetry_info *ti)
 		}
 	}
 
-	rinfo->num_groups = num_groups;
+	for (int i = 0; i < ti->info.base.num_groups; i++) {
+		/* Expose groups once successfully initialized */
+		if (!scmi_telemetry_group_config_lookup(ti, &rinfo->grps[i]))
+			rinfo->num_groups++;
+		else
+			trace_scmi_tlm_access(0, "GROUP_LOOKUP_FAILED", 0, 0);
+	}
 
 	return 0;
 }
@@ -1300,6 +1309,14 @@ static int scmi_telemetry_config_lookup(struct telemetry_info *ti,
 	ph->xops->xfer_put(ph, t);
 
 	return ret;
+}
+
+static int scmi_telemetry_group_config_lookup(struct telemetry_info *ti,
+					      struct scmi_telemetry_group *grp)
+{
+	return scmi_telemetry_config_lookup(ti, grp->info->grp_id, &grp->enabled,
+					    &grp->active_update_interval,
+					    &grp->current_mode, false);
 }
 
 static void iter_enabled_list_prepare_message(void *message,
