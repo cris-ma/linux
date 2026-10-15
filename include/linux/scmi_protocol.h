@@ -919,6 +919,7 @@ struct scmi_telemetry_group {
 	struct scmi_telemetry_grp_info *info;
 	unsigned int active_update_interval;
 	struct scmi_telemetry_intervals *intervals;
+	enum scmi_telemetry_collection current_mode;
 };
 
 struct scmi_telemetry_de_info {

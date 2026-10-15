@@ -3077,6 +3077,49 @@ static int scmi_telemetry_shmti_scan(struct telemetry_info *ti,
 	return ret;
 }
 
+static void scmi_telemetry_group_state_update(struct telemetry_info *ti,
+					      struct scmi_telemetry_group *grp,
+					      const bool *enable, const bool *tstamp)
+{
+	struct scmi_telemetry_res_info *rinfo;
+
+	rinfo = ti->res_get(ti);
+	for (int i = 0; i < grp->info->num_des; i++) {
+		struct scmi_telemetry_de *de = rinfo->des[grp->des[i]];
+
+		guard(mutex)(&(to_tde(de)->mtx));
+		if (enable)
+			scmi_telemetry_de_state_update(ti, ENA_STATE,
+						       &de->enabled, *enable);
+
+		if (tstamp && de->tstamp_support)
+			scmi_telemetry_de_state_update(ti, ENA_TSTAMP,
+						       &de->tstamp_enabled, *tstamp);
+	}
+}
+
+static void scmi_telemetry_group_disable(struct telemetry_info *ti,
+					 struct scmi_telemetry_group *grp)
+{
+	struct scmi_telemetry_res_info *rinfo;
+
+	rinfo = ti->res_get(ti);
+	/*
+	 * Unlink the related BLK_TS/UUID lines of DEs composing the group
+	 * and invalidate SHMTI reference.
+	 */
+	for (int i = 0; i < grp->info->num_des; i++) {
+		struct telemetry_de *tde = to_tde(rinfo->des[grp->des[i]]);
+
+		guard(mutex)(&tde->mtx);
+
+		scmi_telemetry_blkts_unlink(tde);
+
+		tde->sid = SHMTI_ID_INVALID;
+		tde->offset = 0;
+	}
+}
+
 static struct payload __iomem *
 scmi_telemetry_blkts_payld_locate(struct device *dev,
 				  struct telemetry_shmti *shmti, u32 *bts_offs,
@@ -3424,22 +3467,83 @@ scmi_telemetry_tde_state_set_resp_process(struct telemetry_info *ti,
 	return 0;
 }
 
+static int
+scmi_telemetry_group_state_set_resp_process(struct telemetry_info *ti,
+					    struct scmi_telemetry_group *grp,
+					    struct scmi_msg_resp_tlm_de_config *r)
+{
+	u32 sid = le32_to_cpu(r->shmti_id);
+	int ret;
+
+	/*
+	 * 3.12.4.8 TELEMETRY_DE_CONFIGURE - SHMTI ID
+	 * This field is optional and is set to 0xFFFFFFFF if any of the
+	 * following are true:
+	 *  - no DE or event group is being enabled.
+	 *  - No SHMTI is supported.
+	 *  - SHMTI is not used for this DE or event group. This could
+	 *  be the case for example, if this DE is associated with a FastChannel.
+	 *  the platform does not support returning this information.
+	 */
+	if (IS_SHMTI_ID_VALID(sid)) {
+		if (sid >= ti->num_shmti)
+			return -EPROTO;
+
+		/*
+		 * A full SHMTI scan is needed when enabling a
+		 * group or its timestamps in order to retrieve
+		 * offsets: note that when group-timestamp is
+		 * enabled for composing DEs a re-scan is needed
+		 * since some DEs could have been relocated due
+		 * to lack of space in the TDCF.
+		 */
+		ret = scmi_telemetry_shmti_scan(ti, sid, SCAN_UPDATE);
+		if (ret) {
+			dev_err(ti->ph->dev,
+				"Failed group-scan of SHMTI ID:%d - ret:%d\n",
+				sid, ret);
+			return ret;
+		}
+	} else {
+		/* Unlink the related BLK_TS/UUID lines on disable */
+		scmi_telemetry_group_disable(ti, grp);
+	}
+
+	return 0;
+}
+
 static void
 scmi_telemetry_state_cache_update(struct telemetry_info *ti,
 				  const bool *enable, bool *enabled_state,
 				  const bool *tstamp, bool *tstamp_enabled_state,
+				  struct scmi_telemetry_group *grp,
 				  struct scmi_telemetry_de *de)
 {
-	if (!de)
+	if ((!grp && !de) || (grp && de))
 		return;
 
-	if (enable)
-		scmi_telemetry_de_state_update(ti, ENA_STATE,
-					       enabled_state, *enable);
+	if (enable) {
+		if (!grp)
+			scmi_telemetry_de_state_update(ti, ENA_STATE,
+						       enabled_state,
+						       *enable);
+		else
+			*enabled_state = *enable;
+	}
 
-	if (tstamp && de->tstamp_support)
-		scmi_telemetry_de_state_update(ti, ENA_TSTAMP,
-					       tstamp_enabled_state, *tstamp);
+	if (tstamp) {
+		if (!grp) {
+			if (de->tstamp_support)
+				scmi_telemetry_de_state_update(ti, ENA_TSTAMP,
+							       tstamp_enabled_state,
+							       *tstamp);
+		} else {
+			*tstamp_enabled_state = *tstamp;
+		}
+	}
+
+	if (grp)
+		scmi_telemetry_group_state_update(ti, grp, enable, tstamp);
 }
 
 static inline bool
@@ -3462,8 +3566,9 @@ scmi_telemetry_remote_state_update_needed(struct telemetry_info *ti,
 	if ((!enable || !*enable) && !*enabled_state) {
 		scmi_telemetry_state_cache_update(ti, enable,
 						  enabled_state, tstamp,
-						  tstamp_enabled_state, obj);
-
+						  tstamp_enabled_state,
+						  is_group ? obj : NULL,
+						  !is_group ? obj : NULL);
 		return false;
 	}
 
@@ -3564,7 +3669,7 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 		 * has succedeed keep our state in sync with HW.
 		 */
 		scmi_telemetry_state_cache_update(ti, enable, &de->enabled,
-						  tstamp, &de->tstamp_enabled, de);
+						  tstamp, &de->tstamp_enabled, NULL, de);
 		/* Process response, update DEs location tracking */
 		ret = scmi_telemetry_tde_state_set_resp_process(ti, de, resp);
 		if (!ret)
@@ -3573,6 +3678,56 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 			dev_err(ph->dev,
 				"Could NOT process DE ID 0x%08X state response - ret:%d\n",
 				tde->de.info->id, ret);
+	}
+
+	ph->xops->xfer_put(ph, t);
+
+	return ret;
+}
+
+static int scmi_telemetry_group_state_set(const struct scmi_protocol_handle *ph,
+					  const bool *enable, const bool *tstamp,
+					  struct scmi_telemetry_group *grp)
+{
+	struct scmi_msg_resp_tlm_de_config *resp;
+	struct telemetry_info *ti = ph->get_priv(ph);
+	struct scmi_msg_tlm_de_config *msg;
+	struct scmi_xfer *t;
+	int ret;
+
+	/* Stall concurrent configuration request */
+	guard(mutex)(&ti->config_mtx);
+
+	if (!scmi_telemetry_remote_state_update_needed(ti, enable, &grp->enabled,
+						       tstamp, &grp->tstamp_enabled,
+						       true, grp))
+		return 0;
+
+	ret = ph->xops->xfer_get_init(ph, TELEMETRY_DE_CONFIGURE,
+				      sizeof(*msg), sizeof(*resp), &t);
+	if (ret)
+		return ret;
+
+	msg = t->tx.buf;
+	scmi_telemetry_state_message_prepare(msg, grp->info->grp_id, true,
+					     enable, &grp->enabled,
+					     tstamp, &grp->tstamp_enabled);
+	resp = t->rx.buf;
+	ret = ph->xops->do_xfer(ph, t);
+	if (!ret) {
+		/*
+		 * Update cached state on command success anyway, despite any
+		 * possible later response validation issue: once the command
+		 * has succedeed keep our state in sync with HW.
+		 */
+		scmi_telemetry_state_cache_update(ti, enable, &grp->enabled,
+						  tstamp, &grp->tstamp_enabled,
+						  grp, NULL);
+		ret = scmi_telemetry_group_state_set_resp_process(ti, grp, resp);
+		if (ret)
+			dev_err(ph->dev,
+				"Could NOT process GROUP %u state response - ret:%d\n",
+				grp->info->grp_id, ret);
 	}
 
 	ph->xops->xfer_put(ph, t);
@@ -3645,20 +3800,29 @@ static int scmi_telemetry_state_set(const struct scmi_protocol_handle *ph,
 				    uuid_t *uuid)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
-	struct scmi_telemetry_de *de;
+	const struct scmi_telemetry_res_info *rinfo;
 
-	if (is_group)
-		return -EOPNOTSUPP;
+	rinfo = scmi_telemetry_resources_get(ph);
+	if (!is_group) {
+		struct scmi_telemetry_de *de;
 
-	scmi_telemetry_resources_get(ph);
-	de = xa_load(&ti->xa_des, id);
-	if (!de)
-		return -ENODEV;
+		de = xa_load(&ti->xa_des, id);
+		if (!de)
+			return -ENODEV;
 
-	/* Filter out unplausible timestamp requests */
-	return scmi_telemetry_tde_state_set(ph, enable,
-					    de->tstamp_support ? tstamp : NULL,
-					    de, sid, offset, uuid);
+		/* Filter out unplausible timestamp requests */
+		return scmi_telemetry_tde_state_set(ph, enable,
+						    de->tstamp_support ? tstamp : NULL,
+						    de, sid, offset, uuid);
+	} else {
+		struct scmi_telemetry_group *grp;
+
+		if (id >= rinfo->num_groups)
+			return -EINVAL;
+
+		grp = &rinfo->grps[id];
+		return scmi_telemetry_group_state_set(ph, enable, tstamp, grp);
+	}
 }
 
 static int
@@ -3671,6 +3835,7 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_msg_tlm_config_set *msg;
 	bool tlm_enable, *current_state, is_group;
+	struct scmi_telemetry_res_info *rinfo;
 	unsigned int *active_update_interval;
 	struct scmi_xfer *t;
 	__le32 interval;
@@ -3684,12 +3849,24 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 		return -EOPNOTSUPP;
 
 	is_group = res_id != SCMI_TLM_GRP_INVALID;
-	if (is_group)
-		return -EOPNOTSUPP;
+	if (is_group) {
+		rinfo = ti->res_get(ti);
 
-	active_update_interval = &ti->info.active_update_interval;
-	current_mode = &ti->info.current_mode;
-	current_state = &ti->info.enabled;
+		if (res_id >= rinfo->num_groups ||
+		    !ti->info.per_group_config_support)
+			return -EINVAL;
+	}
+
+	if (!is_group) {
+		active_update_interval = &ti->info.active_update_interval;
+		current_mode = &ti->info.current_mode;
+		current_state = &ti->info.enabled;
+	} else {
+		active_update_interval =
+			&rinfo->grps[res_id].active_update_interval;
+		current_mode = &rinfo->grps[res_id].current_mode;
+		current_state = &rinfo->grps[res_id].enabled;
+	}
 
 	if (!enable && !update_interval && (!mode || *mode == *current_mode))
 		return 0;
