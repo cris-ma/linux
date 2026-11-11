@@ -136,7 +136,7 @@ static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 	out->abi_version = SCMI_TLM_CURRENT_ABI_VERSION;
 	out->abi_features = SCMI_TLM_ABI_FEAT_UUID_LIST |
 		SCMI_TLM_ABI_FEAT_BATCH_STATE | SCMI_TLM_ABI_FEAT_BATCHED_CFG |
-		SCMI_TLM_ABI_FEAT_DE_TRACKING;
+		SCMI_TLM_ABI_FEAT_DE_TRACKING | SCMI_TLM_ABI_FEAT_RESET;
 	if (IS_ENABLED(CONFIG_EVENTFD))
 		out->abi_features |= SCMI_TLM_ABI_FEAT_EVENT;
 	export_uuid(out->primary_de_impl_version, &in->base.primary_revision);
@@ -1059,6 +1059,12 @@ scmi_tlm_shmtis_list_get_ioctl(struct scmi_tlm_instance *ti, unsigned long arg)
 	return 0;
 }
 
+static long scmi_tlm_reset_ioctl(const struct scmi_tlm_instance *ti,
+				 unsigned long arg)
+{
+	return ti->tsp->ops->reset(ti->tsp->ph);
+}
+
 static long
 scmi_tlm_uuid_list_get_ioctl(const struct scmi_tlm_instance *ti,
 			     unsigned long arg)
@@ -1299,7 +1305,9 @@ static long scmi_tlm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 	case SCMI_TLM_GET_SHMTI_LIST:
 		return scmi_tlm_shmtis_list_get_ioctl(ti, arg);
 	case SCMI_TLM_RESET:
-		return -EOPNOTSUPP;
+		if (writable)
+			return scmi_tlm_reset_ioctl(ti, arg);
+		break;
 	case SCMI_TLM_GET_UUID_LIST:
 		return scmi_tlm_uuid_list_get_ioctl(ti, arg);
 	case SCMI_TLM_EVENT_SUBSCRIBE:
