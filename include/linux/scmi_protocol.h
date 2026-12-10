@@ -891,6 +891,7 @@ enum scmi_telemetry_compo_type {
 
 enum scmi_telemetry_collection {
 	SCMI_TLM_COLLECTION_ONDEMAND,
+	SCMI_TLM_COLLECTION_NOTIFICATION,
 	SCMI_TLM_COLLECTION_SINGLE_READ,
 };
 
@@ -1009,10 +1010,12 @@ struct scmi_telemetry_de_sample {
  * @de_lookup: get a specific DE descriptor from the DE id.
  * @res_get: get a reference to the Telemetry resources descriptor.
  * @state_get: retrieve the specific DE state, if NULL returns the
- *	       cumulative state of all DEs.
+ *	       cumulative state of all DEs. Global group state can be looked-up
+ *	       directly from @scmi_telemetry_info via @info_get.
  * @state_set: enable/disable the specific DE or GROUP with or without timestamps.
  * @collection_configure: choose a sampling rate and enable SHMTI/FC sampling
- *			  for on demand collection via @de_data_read.
+ *			  for on demand collection via @de_data_read or async
+ *			  notificatioins for all the enabled DEs.
  * @de_data_read: on-demand read of a single DE and related optional timestamp:
  *		  the value will be retrieved at the proper SHMTI offset OR
  *		  from the dedicated FC area (if supported by that DE).
@@ -1258,6 +1261,7 @@ enum scmi_notification_events {
 	SCMI_EVENT_SYSTEM_POWER_STATE_NOTIFIER = 0x0,
 	SCMI_EVENT_POWERCAP_CAP_CHANGED = 0x0,
 	SCMI_EVENT_POWERCAP_MEASUREMENTS_CHANGED = 0x1,
+	SCMI_EVENT_TELEMETRY_UPDATE = 0x0,
 };
 
 struct scmi_power_state_changed_report {
@@ -1344,5 +1348,13 @@ struct scmi_powercap_meas_changed_report {
 	unsigned int	agent_id;
 	unsigned int	domain_id;
 	unsigned int	power;
+};
+
+struct scmi_telemetry_update_report {
+	ktime_t		timestamp;
+	unsigned int	agent_id;
+	int		status;
+	unsigned int	num_dwords;
+	unsigned int	dwords[];
 };
 #endif /* _LINUX_SCMI_PROTOCOL_H */
