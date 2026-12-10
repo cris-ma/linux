@@ -889,9 +889,14 @@ enum scmi_telemetry_compo_type {
 #define SCMI_TLM_BUILD_UPDATE_INTERVAL(s, e)				    \
 	(FIELD_PREP(GENMASK(20, 5), (s)) | FIELD_PREP(GENMASK(4, 0), (e) & GENMASK(4, 0)))
 
+enum scmi_telemetry_collection {
+	SCMI_TLM_COLLECTION_ONDEMAND,
+};
+
 #define SCMI_TLM_GRP_INVALID	0xFFFFFFFF
 
 struct scmi_telemetry_intervals {
+	unsigned int grp_id;
 	bool discrete;
 	unsigned int num_intervals;
 #define SCMI_TLM_UPDATE_INTVL_SEGMENT_LOW	0
@@ -900,8 +905,23 @@ struct scmi_telemetry_intervals {
 	unsigned int update_intervals[] __counted_by(num_intervals);
 };
 
+struct scmi_telemetry_grp_info {
+	unsigned int grp_id;
+	unsigned int num_des;
+	unsigned int num_intervals;
+};
+
+struct scmi_telemetry_group {
+	bool enabled;
+	bool tstamp_enabled;
+	unsigned int *des;
+	char *des_str;
+	struct scmi_telemetry_grp_info *info;
+};
+
 struct scmi_telemetry_de_info {
 	unsigned int id;
+	unsigned int grp_id;
 	unsigned int data_sz;
 	unsigned int type;
 	unsigned int unit;
@@ -921,6 +941,7 @@ struct scmi_telemetry_de {
 	bool enabled;
 	bool tstamp_enabled;
 	struct scmi_telemetry_de_info *info;
+	struct scmi_telemetry_group *grp;
 };
 
 struct scmi_telemetry_res_info {
@@ -928,12 +949,20 @@ struct scmi_telemetry_res_info {
 	unsigned int num_des;
 	struct scmi_telemetry_de **des;
 	struct scmi_telemetry_de_info *dei_store;
+	unsigned int num_groups;
+	/*
+	 * Allocated at max capacity and populated dynamically
+	 * at runtime, cannot be counted_by num_groups.
+	 */
+	struct scmi_telemetry_group *grps;
+	struct scmi_telemetry_grp_info *grps_store;
 };
 
 struct scmi_telemetry_base_info {
 	unsigned int version;
 	uuid_t primary_revision;
 	unsigned int num_des;
+	unsigned int num_groups;
 	unsigned int num_intervals;
 	unsigned int num_shmtis;
 };
@@ -947,6 +976,7 @@ struct scmi_telemetry_shmti_info {
 
 struct scmi_telemetry_info {
 	bool continuous_update_support;
+	bool per_group_config_support;
 	bool reset_support;
 	bool fc_support;
 	struct scmi_telemetry_base_info base;
@@ -956,6 +986,7 @@ struct scmi_telemetry_info {
 	unsigned int num_uuids;
 	uuid_t * __rcu *uuids;
 	bool enabled;
+	enum scmi_telemetry_collection current_mode;
 };
 
 struct scmi_telemetry_de_sample {
@@ -974,13 +1005,14 @@ struct scmi_telemetry_de_sample {
  * @res_get: get a reference to the Telemetry resources descriptor.
  * @state_get: retrieve the specific DE state, if NULL returns the
  *	       cumulative state of all DEs.
- * @state_set: enable/disable the specific DE with or without timestamps.
+ * @state_set: enable/disable the specific DE or GROUP with or without timestamps.
  * @collection_configure: choose a sampling rate and enable SHMTI/FC sampling
  *			  for on demand collection via @de_data_read.
  * @de_data_read: on-demand read of a single DE and related optional timestamp:
  *		  the value will be retrieved at the proper SHMTI offset OR
  *		  from the dedicated FC area (if supported by that DE).
- * @des_bulk_read: on-demand read of all the currently enabled DEs.
+ * @des_bulk_read: on-demand read of all the currently enabled DEs, or just
+ *		   the ones belonging to a specific group when provided.
  */
 struct scmi_telemetry_proto_ops {
 	const struct scmi_telemetry_info *(*info_get)
@@ -993,15 +1025,17 @@ struct scmi_telemetry_proto_ops {
 			 const u32 *id, bool *enabled, bool *tstamp_enabled,
 			 u32 *sid, u32 *offset, uuid_t *uuid);
 	int (*state_set)(const struct scmi_protocol_handle *ph,
-			 u32 id, const bool *enable, const bool *tstamp,
-			 u32 *sid, u32 *offset, uuid_t *uuid);
+			 bool is_group, u32 id, const bool *enable,
+			 const bool *tstamp, u32 *sid, u32 *offset,
+			 uuid_t *uuid);
 	int (*collection_configure)(const struct scmi_protocol_handle *ph,
-				    const bool *enable,
-				    const unsigned int *update_interval);
+				    unsigned int res_id, const bool *enable,
+				    const unsigned int *update_interval,
+				    const enum scmi_telemetry_collection *mode);
 	int __must_check (*de_data_read)(const struct scmi_protocol_handle *ph,
 					 struct scmi_telemetry_de_sample *sample);
 	int __must_check (*des_bulk_read)(const struct scmi_protocol_handle *ph,
-					  unsigned int *num_samples,
+					  int grp_id, unsigned int *num_samples,
 					  struct scmi_telemetry_de_sample *samples);
 };
 

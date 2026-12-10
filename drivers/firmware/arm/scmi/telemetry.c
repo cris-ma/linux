@@ -71,6 +71,7 @@ struct scmi_msg_resp_tlm_prot_attrs {
 	__le32 de_implem_rev_dword[SCMI_TLM_DE_IMPL_NUM_DWORDS];
 	__le32 attributes_1;
 #define SUPPORTS_CONTINUOS_UPDATE(a)	(le32_get_bits((a)->attributes_1, BIT(30)))
+#define SUPPORTS_PER_GROUP_CONFIG(a)	(le32_get_bits((a)->attributes_1, BIT(18)))
 #define SUPPORTS_RESET(a)		(le32_get_bits((a)->attributes_1, BIT(17)))
 #define SUPPORTS_FC(a)			(le32_get_bits((a)->attributes_1, BIT(16)))
 #define GET_ATTRS_NUM_SHMTI(a)		(le32_get_bits((a)->attributes_1, GENMASK(15, 0)))
@@ -134,7 +135,9 @@ struct scmi_msg_tlm_update_intrvs {
 	__le32 index;
 	__le32 group_identifier;
 	__le32 flags;
-#define ALL_DES_SELECTOR	0x2
+#define	ALL_DES_THAT_HAVE_NO_GROUP	0x0
+#define SPECIFIC_GROUP_DES		0x1
+#define ALL_DES_ANY_GROUP		0x2
 };
 
 struct scmi_msg_resp_tlm_update_intrvs {
@@ -168,6 +171,9 @@ struct scmi_msg_tlm_de_config {
 #define CFG_ENABLE_NO_TSTAMP	BIT(0)
 #define CFG_ENABLE_WTH_TSTAMP	BIT(1)
 #define CFG_DISABLE_ALL		BIT(2)
+#define CFG_GROUP_SELECTOR		BIT(3)
+#define CFG_EVENT_DE		0
+#define CFG_EVENT_GROUP		1
 #define CFG_DISABLE_ONE		0x0
 };
 
@@ -185,7 +191,8 @@ struct scmi_msg_tlm_config_set {
 #define	TELEMETRY_ENABLE_MSK		(BIT(0))
 #define	TELEMETRY_MODE_MSK		GENMASK(4, 1)
 #define	TELEMETRY_SELECTOR_MSK		GENMASK(8, 5)
-#define	TELEMETRY_MODE_ONDEMAND		(0)
+#define	TELEMETRY_SELECTOR_ORPHANS	(0)
+#define	TELEMETRY_SELECTOR_GROUP	(1)
 #define	TELEMETRY_SELECTOR_ALL		(2)
 	__le32 sampling_rate;
 };
@@ -808,12 +815,14 @@ scmi_telemetry_proto_attr_process(struct telemetry_info *ti,
 	__be32 de_impl_version[SCMI_TLM_DE_IMPL_NUM_DWORDS];
 
 	ti->info.base.num_des = le32_to_cpu(resp->de_num);
+	ti->info.base.num_groups = le32_to_cpu(resp->groups_num);
 	for (int i = 0; i < SCMI_TLM_DE_IMPL_NUM_DWORDS; i++)
 		de_impl_version[i] =
 			cpu_to_be32(le32_to_cpu(resp->de_implem_rev_dword[i]));
 	import_uuid(&ti->info.base.primary_revision, (const __u8 *)&de_impl_version);
 
 	ti->info.continuous_update_support = SUPPORTS_CONTINUOS_UPDATE(resp);
+	ti->info.per_group_config_support = SUPPORTS_PER_GROUP_CONFIG(resp);
 	ti->info.reset_support = SUPPORTS_RESET(resp);
 	ti->info.fc_support = SUPPORTS_FC(resp);
 	ti->num_shmti = GET_ATTRS_NUM_SHMTI(resp);
@@ -981,6 +990,7 @@ static int scmi_telemetry_de_descriptor_parse(struct telemetry_info *ti,
 	const struct scmi_de_desc *desc = *next;
 	struct device *dev = ti->ph->dev;
 	size_t payld_sz = sizeof(*desc);
+	unsigned int grp_id;
 	bool fc_support;
 	int ret;
 
@@ -996,6 +1006,22 @@ static int scmi_telemetry_de_descriptor_parse(struct telemetry_info *ti,
 
 	tde->de.fc_support = fc_support;
 	tde->de.info->id = le32_to_cpu(desc->de_id);
+	grp_id = le32_to_cpu(desc->group_id);
+	if (grp_id != SCMI_TLM_GRP_INVALID) {
+		struct scmi_telemetry_res_info *rinfo;
+
+		/* Get rinfo without triggering a recursive enumeration */
+		rinfo = __scmi_telemetry_resources_get(ti);
+
+		/* Group descriptors are empty but allocated at this point */
+		if (grp_id >= ti->info.base.num_groups)
+			return -EINVAL;
+
+		/* Link to parent group */
+		tde->de.grp = &rinfo->grps[grp_id];
+	}
+
+	tde->de.info->grp_id = grp_id;
 	tde->de.info->data_sz = le32_to_cpu(desc->de_data_sz);
 	tde->de.info->type = GET_DE_TYPE(desc);
 	tde->de.info->unit = GET_DE_UNIT(desc);
@@ -1133,17 +1159,116 @@ static int iter_de_descr_process_response(const struct scmi_protocol_handle *ph,
 	/* Count timestamped DEs */
 	ti->num_des_tstamp += !!tde->de.tstamp_support;
 
+	/* Account for this DE in group num_de counter */
+	if (tde->de.grp)
+		tde->de.grp->info->num_des++;
+
+	return 0;
+}
+
+static int
+scmi_telemetry_de_groups_init(struct telemetry_info *ti)
+{
+	struct scmi_telemetry_res_info *rinfo;
+	unsigned int num_groups = 0;
+
+	/* Get rinfo without triggering a recursive enumeration */
+	rinfo = __scmi_telemetry_resources_get(ti);
+
+	/* Bailout when no DEs were discovered */
+	if (!rinfo->num_des)
+		return 0;
+
+	/* Allocate all groups DEs IDs arrays at first ... */
+	for (int i = 0; i < ti->info.base.num_groups; i++, num_groups++) {
+		struct scmi_telemetry_group *grp = &rinfo->grps[i];
+		size_t des_str_sz;
+
+		unsigned int *des __free(kfree) =
+			kzalloc_objs(unsigned int, grp->info->num_des);
+		if (!des)
+			break;
+
+		/*
+		 * Max size 32bit ID string in Hex: 0xCAFECAFE
+		 *  - 10 digits + ' '/'\n' = 11 bytes per  number
+		 *  - terminating NUL character
+		 */
+		des_str_sz = grp->info->num_des * 11 + 1;
+		char *des_str __free(kfree) = kzalloc_objs(*des_str, des_str_sz);
+		if (!des_str)
+			break;
+
+		grp->des = no_free_ptr(des);
+		grp->des_str = no_free_ptr(des_str);
+	}
+
+	/* Unroll on failure... */
+	if (num_groups < ti->info.base.num_groups) {
+		for (int i = num_groups - 1; i >= 0; i--) {
+			kfree(rinfo->grps[i].des);
+			rinfo->grps[i].des = NULL;
+			kfree(rinfo->grps[i].des_str);
+			rinfo->grps[i].des_str = NULL;
+		}
+
+		return -ENOMEM;
+	}
+
+	/* Reset group DE counters before populating */
+	for (int i = 0; i < ti->info.base.num_groups; i++)
+		rinfo->grps[i].info->num_des = 0;
+
+	/* Scan DEs and populate DE IDs arrays for all groups */
+	for (int i = 0; i < rinfo->num_des; i++) {
+		struct scmi_telemetry_group *grp;
+
+		grp = rinfo->des[i]->grp;
+		if (!grp)
+			continue;
+
+		/*
+		 * Note that, at this point, num_des is guaranteed to be
+		 * sane (in-bounds) by construction.
+		 */
+		grp->des[grp->info->num_des++] = i;
+	}
+
+	/* Build composing DES string */
+	for (int i = 0; i < ti->info.base.num_groups; i++) {
+		struct scmi_telemetry_group *grp = &rinfo->grps[i];
+		size_t bufsize = grp->info->num_des * 11 + 1;
+		char *buf = grp->des_str;
+
+		for (int j = 0; j < grp->info->num_des; j++) {
+			char term = j != (grp->info->num_des - 1) ? ' ' : '\0';
+			int len;
+
+			len = scnprintf(buf, bufsize, "0x%08X%c",
+					rinfo->des[grp->des[j]]->info->id, term);
+
+			buf += len;
+			bufsize -= len;
+		}
+	}
+
+	rinfo->num_groups = num_groups;
+
 	return 0;
 }
 
 static int scmi_telemetry_config_lookup(struct telemetry_info *ti,
-					bool *enabled,
-					unsigned int *active_update_interval)
+					unsigned int grp_id, bool *enabled,
+					unsigned int *active_update_interval,
+					enum scmi_telemetry_collection *mode,
+					bool ignore_groups)
 {
 	const struct scmi_protocol_handle *ph = ti->ph;
 	struct scmi_msg_tlm_config_get *msg;
 	struct scmi_msg_resp_tlm_config_get *resp;
+	bool is_group = grp_id != SCMI_TLM_GRP_INVALID;
 	struct scmi_xfer *t;
+	u32 flags;
 	int ret;
 
 	ret = ph->xops->xfer_get_init(ph, TELEMETRY_CONFIG_GET,
@@ -1152,15 +1277,22 @@ static int scmi_telemetry_config_lookup(struct telemetry_info *ti,
 		return ret;
 
 	msg = t->tx.buf;
-	msg->group_identifier = SCMI_TLM_GRP_INVALID;
+	msg->group_identifier = cpu_to_le32(grp_id);
 
-	msg->flags = cpu_to_le32(FIELD_PREP(TELEMETRY_GET_SELECTOR_MSK,
-					    TELEMETRY_SELECTOR_ALL));
+	/* Spec mandates the ALL selector when per-group config not available */
+	if (!ti->info.per_group_config_support || ignore_groups)
+		flags = FIELD_PREP(TELEMETRY_GET_SELECTOR_MSK, TELEMETRY_SELECTOR_ALL);
+	else
+		flags = FIELD_PREP(TELEMETRY_GET_SELECTOR_MSK, !is_group ?
+				   TELEMETRY_SELECTOR_ORPHANS : TELEMETRY_SELECTOR_GROUP);
+
+	msg->flags = cpu_to_le32(flags);
 
 	resp = t->rx.buf;
 	ret = ph->xops->do_xfer(ph, t);
 	if (!ret) {
 		*enabled = le32_get_bits(resp->control, TELEMETRY_ENABLE_MSK);
+		*mode = le32_get_bits(resp->control, TELEMETRY_MODE_MSK);
 		*active_update_interval =
 			SCMI_TLM_GET_UPDATE_INTERVAL(le32_to_cpu(resp->sampling_rate));
 	}
@@ -1287,8 +1419,11 @@ static int scmi_telemetry_initial_state_lookup(struct telemetry_info *ti)
 	struct device *dev = ti->ph->dev;
 	int ret;
 
-	ret = scmi_telemetry_config_lookup(ti, &ti->info.enabled,
-					   &ti->info.active_update_interval);
+	/* Discover the initial state ONLY for DEs, ignoring groups */
+	ret = scmi_telemetry_config_lookup(ti, SCMI_TLM_GRP_INVALID,
+					   &ti->info.enabled,
+					   &ti->info.active_update_interval,
+					   &ti->info.current_mode, true);
 	if (ret)
 		return ret;
 
@@ -1304,12 +1439,13 @@ static int scmi_telemetry_initial_state_lookup(struct telemetry_info *ti)
 	 * it would carry a considerable risk of assimilating trash as DEs.
 	 */
 	dev_info(dev,
-		 "Telemetry found enabled with update interval %lux10^%d\n",
+		 "Telemetry found enabled with update interval %lux10^%d mode:%u\n",
 		 SCMI_TLM_GET_UPDATE_INTERVAL_SECS(ti->info.active_update_interval),
-		 SCMI_TLM_GET_UPDATE_INTERVAL_EXP(ti->info.active_update_interval));
+		 SCMI_TLM_GET_UPDATE_INTERVAL_EXP(ti->info.active_update_interval),
+		 ti->info.current_mode);
 	/*
 	 * Query enabled DEs list: collect states. It will include DEs from any
-	 * interface.
+	 * interface. Enabled groups still NOT enumerated.
 	 */
 	ret = scmi_telemetry_enumerate_des_enabled_list(ti);
 	if (ret) {
@@ -1383,11 +1519,12 @@ static int scmi_telemetry_de_descriptors_get(struct telemetry_info *ti)
 	if (ret)
 		return ret;
 
-	return 0;
+	return scmi_telemetry_de_groups_init(ti);
 }
 
 struct scmi_tlm_ivl_priv {
 	struct scmi_telemetry_intervals **intrvs;
+	u32 grp_id;
 	u32 flags;
 };
 
@@ -1399,7 +1536,7 @@ static void iter_intervals_prepare_message(void *message,
 	const struct scmi_tlm_ivl_priv *p = priv;
 
 	msg->index = cpu_to_le32(desc_index);
-	msg->group_identifier = SCMI_TLM_GRP_INVALID;
+	msg->group_identifier = cpu_to_le32(p->grp_id);
 	msg->flags = cpu_to_le32(p->flags);
 }
 
@@ -1436,6 +1573,7 @@ static int iter_intervals_update_state(struct scmi_iterator_state *st,
 
 		intrvs->num_intervals = inum;
 		intrvs->discrete = discrete;
+		intrvs->grp_id = p->grp_id;
 		st->max_resources = intrvs->num_intervals;
 
 		*p->intrvs = intrvs;
@@ -1462,7 +1600,7 @@ iter_intervals_process_response(const struct scmi_protocol_handle *ph,
 static int
 scmi_tlm_enumerate_update_intervals(struct telemetry_info *ti,
 				    struct scmi_telemetry_intervals **intervals,
-				    unsigned int flags)
+				    int grp_id, unsigned int flags)
 {
 	struct scmi_iterator_ops ops = {
 		.prepare_message = iter_intervals_prepare_message,
@@ -1472,6 +1610,7 @@ scmi_tlm_enumerate_update_intervals(struct telemetry_info *ti,
 	const struct scmi_protocol_handle *ph = ti->ph;
 	struct scmi_telemetry_intervals *intrvs = NULL;
 	struct scmi_tlm_ivl_priv ipriv = {
+		.grp_id = grp_id,
 		.intrvs = &intrvs,
 		.flags = flags,
 	};
@@ -1504,10 +1643,14 @@ static void scmi_telemetry_intervals_free(void *interval)
 static int
 scmi_telemetry_enumerate_common_intervals(struct telemetry_info *ti)
 {
+	unsigned int flags;
 	int ret;
 
+	flags = ti->info.per_group_config_support ?
+		ALL_DES_THAT_HAVE_NO_GROUP: ALL_DES_ANY_GROUP;
+
 	ret = scmi_tlm_enumerate_update_intervals(ti, &ti->info.intervals,
-						  ALL_DES_SELECTOR);
+						  SCMI_TLM_GRP_INVALID, flags);
 	if (ret)
 		return ret;
 
@@ -3277,7 +3420,7 @@ scmi_telemetry_remote_state_update_needed(struct telemetry_info *ti,
 					  const bool *enable, bool *enabled_state,
 					  const bool *tstamp,
 					  bool *tstamp_enabled_state,
-					  void *obj)
+					  bool is_group, void *obj)
 {
 	/* Is anything to do at all on this object ? */
 	if ((!enable || *enable == *enabled_state) &&
@@ -3302,12 +3445,15 @@ scmi_telemetry_remote_state_update_needed(struct telemetry_info *ti,
 
 static inline void
 scmi_telemetry_state_message_prepare(struct scmi_msg_tlm_de_config *msg,
-				     unsigned int id, const bool *enable, bool *enabled_state,
+				     unsigned int id, bool is_group,
+				     const bool *enable, bool *enabled_state,
 				     const bool *tstamp, bool *tstamp_enabled_state)
 {
 	msg->identifier = cpu_to_le32(id);
 	/* Default to disable mode */
 	msg->flags = CFG_DISABLE_ONE;
+	msg->flags |= cpu_to_le32(FIELD_PREP(GENMASK(3, 3),
+					     !is_group ? CFG_EVENT_DE : CFG_EVENT_GROUP));
 
 	if ((!enable && *enabled_state) || (enable && *enable)) {
 		/* Already enabled but tstamp_enabled state changed */
@@ -3369,7 +3515,7 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 
 	if (!scmi_telemetry_remote_state_update_needed(ti, enable, &de->enabled,
 						       tstamp, &de->tstamp_enabled,
-						       de))
+						       false, de))
 		return 0;
 
 	ret = ph->xops->xfer_get_init(ph, TELEMETRY_DE_CONFIGURE,
@@ -3378,7 +3524,8 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 		return ret;
 
 	msg = t->tx.buf;
-	scmi_telemetry_state_message_prepare(msg, de->info->id, enable, &de->enabled,
+	scmi_telemetry_state_message_prepare(msg, de->info->id, false,
+					     enable, &de->enabled,
 					     tstamp, &de->tstamp_enabled);
 
 	resp = t->rx.buf;
@@ -3466,11 +3613,15 @@ static int scmi_telemetry_state_get(const struct scmi_protocol_handle *ph,
 }
 
 static int scmi_telemetry_state_set(const struct scmi_protocol_handle *ph,
-				    u32 id, const bool *enable, const bool *tstamp,
-				    u32 *sid, u32 *offset, uuid_t *uuid)
+				    bool is_group, u32 id, const bool *enable,
+				    const bool *tstamp, u32 *sid, u32 *offset,
+				    uuid_t *uuid)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_telemetry_de *de;
+
+	if (is_group)
+		return -EOPNOTSUPP;
 
 	scmi_telemetry_resources_get(ph);
 	de = xa_load(&ti->xa_des, id);
@@ -3485,12 +3636,14 @@ static int scmi_telemetry_state_set(const struct scmi_protocol_handle *ph,
 
 static int
 scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
-				    const bool *enable,
-				    const unsigned int *update_interval)
+				    unsigned int res_id, const bool *enable,
+				    const unsigned int *update_interval,
+				    const enum scmi_telemetry_collection *mode)
 {
+	enum scmi_telemetry_collection *current_mode, next_mode;
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_msg_tlm_config_set *msg;
-	bool tlm_enable, *current_state;
+	bool tlm_enable, *current_state, is_group;
 	unsigned int *active_update_interval;
 	struct scmi_xfer *t;
 	__le32 interval;
@@ -3500,10 +3653,18 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 	/* Stall concurrent configuration request */
 	guard(mutex)(&ti->config_mtx);
 
+	if (mode && (*mode != SCMI_TLM_COLLECTION_ONDEMAND))
+		return -EOPNOTSUPP;
+
+	is_group = res_id != SCMI_TLM_GRP_INVALID;
+	if (is_group)
+		return -EOPNOTSUPP;
+
 	active_update_interval = &ti->info.active_update_interval;
+	current_mode = &ti->info.current_mode;
 	current_state = &ti->info.enabled;
 
-	if (!enable && !update_interval)
+	if (!enable && !update_interval && (!mode || *mode == *current_mode))
 		return 0;
 
 	ret = ph->xops->xfer_get_init(ph, TELEMETRY_CONFIG_SET,
@@ -3517,17 +3678,20 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 		interval = cpu_to_le32(*active_update_interval);
 
 	tlm_enable = enable ? *enable : *current_state;
+	next_mode = mode ? *mode : *current_mode;
 
 	msg = t->tx.buf;
-	msg->group_identifier = SCMI_TLM_GRP_INVALID;
+	msg->group_identifier = cpu_to_le32(res_id);
 	control = FIELD_PREP(TELEMETRY_ENABLE_MSK, tlm_enable ? 1 : 0) |
-		  FIELD_PREP(TELEMETRY_MODE_MSK, TELEMETRY_MODE_ONDEMAND) |
-		  FIELD_PREP(TELEMETRY_SELECTOR_MSK, TELEMETRY_SELECTOR_ALL);
+		  FIELD_PREP(TELEMETRY_MODE_MSK, next_mode) |
+		  FIELD_PREP(TELEMETRY_SELECTOR_MSK, !is_group ?
+			     TELEMETRY_SELECTOR_ALL : TELEMETRY_SELECTOR_GROUP);
 
 	msg->control = cpu_to_le32(control);
 	msg->sampling_rate = interval;
 	ret = ph->xops->do_xfer(ph, t);
 	if (!ret) {
+		*current_mode = next_mode;
 		*current_state = tlm_enable;
 		if (update_interval)
 			*active_update_interval = le32_to_cpu(interval);
@@ -3902,7 +4066,8 @@ static int scmi_telemetry_de_data_read(const struct scmi_protocol_handle *ph,
 }
 
 static int
-scmi_telemetry_samples_collect(struct telemetry_info *ti, unsigned int *num_samples,
+scmi_telemetry_samples_collect(struct telemetry_info *ti, int grp_id,
+			       unsigned int *num_samples,
 			       struct scmi_telemetry_de_sample *samples)
 {
 	const struct scmi_telemetry_res_info *rinfo;
@@ -3917,8 +4082,10 @@ scmi_telemetry_samples_collect(struct telemetry_info *ti, unsigned int *num_samp
 
 		guard(mutex)(&tde->mtx);
 
-		/* Skip disabled DEs */
-		if (!tde->de.enabled)
+		/* Skip disabled DEs and not belonging to the selected Group */
+		if (!tde->de.enabled ||
+		    (grp_id != SCMI_TLM_GRP_INVALID &&
+		     (!tde->de.grp || tde->de.grp->info->grp_id != grp_id)))
 			continue;
 
 		/* Must be checked here to skip disabled and non selected */
@@ -3933,7 +4100,7 @@ scmi_telemetry_samples_collect(struct telemetry_info *ti, unsigned int *num_samp
 }
 
 static int scmi_telemetry_des_bulk_read(const struct scmi_protocol_handle *ph,
-					unsigned int *num_samples,
+					int grp_id, unsigned int *num_samples,
 					struct scmi_telemetry_de_sample *samples)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
@@ -3954,7 +4121,7 @@ static int scmi_telemetry_des_bulk_read(const struct scmi_protocol_handle *ph,
 	 * stale values. Single DE reads and related batch requests can be used
 	 * to attain a more fine grained access with detailed error reporting.
 	 */
-	return scmi_telemetry_samples_collect(ti, num_samples, samples);
+	return scmi_telemetry_samples_collect(ti, grp_id, num_samples, samples);
 }
 
 static const struct scmi_telemetry_proto_ops tlm_proto_ops = {
@@ -4016,6 +4183,18 @@ static int scmi_telemetry_resources_alloc(struct telemetry_info *ti)
 	if (!dei_store)
 		return -ENOMEM;
 
+	/* Array to hold descriptors of discovered GROUPs */
+	struct scmi_telemetry_group *grps __free(kfree) =
+		kzalloc_objs(*grps, ti->info.base.num_groups);
+	if (!grps)
+		return -ENOMEM;
+
+	/* Allocate a set of contiguous Group info descriptors. */
+	struct scmi_telemetry_grp_info *grps_store __free(kfree) =
+		kzalloc_objs(*grps_store, ti->info.base.num_groups);
+	if (!grps_store)
+		return -ENOMEM;
+
 	struct scmi_telemetry_res_info *rinfo __free(kfree) =
 		kzalloc_obj(*rinfo);
 	if (!rinfo)
@@ -4028,6 +4207,12 @@ static int scmi_telemetry_resources_alloc(struct telemetry_info *ti)
 		/* Bind contiguous DE info structures */
 		tdes[i].de.info = &dei_store[i];
 		scmi_telemetry_free_tdes_add(ti, &tdes[i]);
+	}
+
+	for (int i = 0; i < ti->info.base.num_groups; i++) {
+		grps_store[i].grp_id = i;
+		/* Bind contiguous Group info struct */
+		grps[i].info = &grps_store[i];
 	}
 
 	INIT_LIST_HEAD(&ti->fcs_des);
@@ -4043,6 +4228,8 @@ static int scmi_telemetry_resources_alloc(struct telemetry_info *ti)
 
 	rinfo->des = no_free_ptr(des);
 	rinfo->dei_store = no_free_ptr(dei_store);
+	rinfo->grps = no_free_ptr(grps);
+	rinfo->grps_store = no_free_ptr(grps_store);
 
 	/* Ensure all of the above assignments are visible */
 	smp_store_release(&ti->rinfo, no_free_ptr(rinfo));
@@ -4075,6 +4262,9 @@ static void scmi_telemetry_resources_free(struct telemetry_info *ti)
 
 	kfree(rinfo->des);
 	kfree(rinfo->dei_store);
+
+	kfree(rinfo->grps);
+	kfree(rinfo->grps_store);
 
 	kfree(rinfo);
 
@@ -4112,10 +4302,25 @@ static void scmi_telemetry_uuids_cleanup(struct telemetry_info *ti)
 	kfree_rcu_mightsleep(cur_uuids);
 }
 
+static void scmi_telemetry_groups_free(struct scmi_telemetry_res_info *rinfo)
+{
+	/* Cannot be NULL here by construction, make sure it remains like that */
+	if (WARN_ON(!rinfo))
+		return;
+
+	for (int i = 0; i < rinfo->num_groups; i++) {
+		struct scmi_telemetry_group *grp = &rinfo->grps[i];
+
+		kfree(grp->des);
+		kfree(grp->des_str);
+	}
+}
+
 static void scmi_telemetry_instance_cleanup(void *arg)
 {
 	struct telemetry_info *ti = arg;
 
+	scmi_telemetry_groups_free(ti->rinfo);
 	scmi_telemetry_uuids_cleanup(ti);
 	scmi_telemetry_resources_free(ti);
 }

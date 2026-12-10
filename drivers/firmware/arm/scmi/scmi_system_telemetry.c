@@ -293,7 +293,9 @@ scmi_tlm_config_set_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
 		return -EINVAL;
 
 	ena = !!cfg.enable;
-	return tsp->ops->collection_configure(tsp->ph, &ena, &active);
+	cfg.grp_id = SCMI_TLM_GRP_INVALID;
+
+	return tsp->ops->collection_configure(tsp->ph, cfg.grp_id, &ena, &active, NULL);
 }
 
 static long
@@ -463,7 +465,8 @@ scmi_tlm_all_de_config_set_ioctl(const struct scmi_tlm_instance *ti,
 	for (int i = 0; i < rinfo->num_des; i++) {
 		int err;
 
-		err = ti->tsp->ops->state_set(ti->tsp->ph, rinfo->des[i]->info->id,
+		err = ti->tsp->ops->state_set(ti->tsp->ph, false,
+					      rinfo->des[i]->info->id,
 					      &ena, &t_ena, NULL, NULL, NULL);
 		if (err) {
 			/* Carry on BUT report last error */
@@ -534,7 +537,8 @@ scmi_tlm_de_config_set_ioctl(const struct scmi_tlm_instance *ti,
 
 		ena = !!tcfg[i].enable;
 		t_ena = !!tcfg[i].t_enable;
-		ret = ti->tsp->ops->state_set(ti->tsp->ph, tcfg[i].id, &ena, &t_ena,
+		ret = ti->tsp->ops->state_set(ti->tsp->ph, false,
+					      tcfg[i].id, &ena, &t_ena,
 					      &sid, &offset, &uuid);
 		if (ret) {
 			if (!states)
@@ -697,6 +701,7 @@ static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 	void __user *uptr = (void __user *)arg;
 	struct scmi_tlm_setup *tsp = ti->tsp;
 	struct scmi_tlm_data_read bulk;
+	unsigned int grp_id;
 	int ret;
 
 	if (copy_from_user(&bulk, uptr, sizeof(bulk)))
@@ -714,6 +719,7 @@ static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 	if (bulk.num_samples > rinfo->num_des)
 		return -E2BIG;
 
+	grp_id = SCMI_TLM_GRP_INVALID;
 	/* Return max samples on zero-query */
 	if (!bulk.num_samples) {
 		bulk.num_samples = rinfo->num_des;
@@ -728,7 +734,8 @@ static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 	if (!samples)
 		return -ENOMEM;
 
-	ret = tsp->ops->des_bulk_read(tsp->ph, &bulk.num_samples, samples);
+	ret = tsp->ops->des_bulk_read(tsp->ph, grp_id,
+				      &bulk.num_samples, samples);
 	if (ret)
 		return ret;
 
