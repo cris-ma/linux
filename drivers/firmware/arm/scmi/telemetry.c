@@ -70,6 +70,7 @@ struct scmi_msg_resp_tlm_prot_attrs {
 	__le32 groups_num;
 	__le32 de_implem_rev_dword[SCMI_TLM_DE_IMPL_NUM_DWORDS];
 	__le32 attributes_1;
+#define SUPPORTS_SINGLE_READ(a)		(le32_get_bits((a)->attributes_1, BIT(31)))
 #define SUPPORTS_CONTINUOS_UPDATE(a)	(le32_get_bits((a)->attributes_1, BIT(30)))
 #define SUPPORTS_PER_GROUP_CONFIG(a)	(le32_get_bits((a)->attributes_1, BIT(18)))
 #define SUPPORTS_RESET(a)		(le32_get_bits((a)->attributes_1, BIT(17)))
@@ -194,7 +195,14 @@ struct scmi_msg_tlm_config_set {
 #define	TELEMETRY_SELECTOR_ORPHANS	(0)
 #define	TELEMETRY_SELECTOR_GROUP	(1)
 #define	TELEMETRY_SELECTOR_ALL		(2)
+#define TELEMETRY_MODE_ONDEMAND         (0)
+#define TELEMETRY_MODE_SINGLE         (2)
 	__le32 sampling_rate;
+};
+
+struct scmi_msg_resp_telemetry_reading_complete {
+	__le32 num_dwords;
+	__le32 array[] __counted_by_le(num_dwords);
 };
 
 struct scmi_msg_tlm_config_get {
@@ -513,6 +521,7 @@ enum timestamps {
 struct telemetry_de {
 	enum timestamps ts_type;
 	bool enumerated;
+	bool cached_msg;
 	void __iomem *base;
 	struct eplg __iomem *eplg;
 	u32 sid;
@@ -824,6 +833,7 @@ scmi_telemetry_proto_attr_process(struct telemetry_info *ti,
 			cpu_to_be32(le32_to_cpu(resp->de_implem_rev_dword[i]));
 	import_uuid(&ti->info.base.primary_revision, (const __u8 *)&de_impl_version);
 
+	ti->info.single_read_support = SUPPORTS_SINGLE_READ(resp);
 	ti->info.continuous_update_support = SUPPORTS_CONTINUOS_UPDATE(resp);
 	ti->info.per_group_config_support = SUPPORTS_PER_GROUP_CONFIG(resp);
 	ti->info.reset_support = SUPPORTS_RESET(resp);
@@ -3862,8 +3872,9 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 	/* Stall concurrent configuration request */
 	guard(mutex)(&ti->config_mtx);
 
-	if (mode && (*mode != SCMI_TLM_COLLECTION_ONDEMAND))
-		return -EOPNOTSUPP;
+	if (mode && ((*mode > SCMI_TLM_COLLECTION_SINGLE_READ) ||
+	    (*mode == SCMI_TLM_COLLECTION_SINGLE_READ && !ti->info.single_read_support)))
+		return -EINVAL;
 
 	is_group = res_id != SCMI_TLM_GRP_INVALID;
 	if (is_group) {
@@ -4345,6 +4356,163 @@ static int scmi_telemetry_des_bulk_read(const struct scmi_protocol_handle *ph,
 	return scmi_telemetry_samples_collect(ti, grp_id, num_samples, samples);
 }
 
+static void
+scmi_telemetry_msg_payld_process(struct telemetry_info *ti,
+				 unsigned int num_dwords, __le32 *dwords,
+				 size_t payld_bytes, bool cacheable)
+{
+	struct scmi_telemetry_res_info *rinfo;
+	u32 next = 0;
+
+	rinfo = ti->res_get(ti);
+	if (!rinfo->fully_enumerated) {
+		dev_warn_once(ti->ph->dev,
+			      "Cannot process DEs in message payload. Drop.\n");
+		return;
+	}
+
+	while (next < num_dwords) {
+		struct payload *payld = (struct payload *)&dwords[next];
+		struct scmi_telemetry_de_sample sample = {};
+		struct scmi_telemetry_de *de;
+		struct telemetry_de *tde;
+		u32 de_id, meta = le32_to_cpu(payld->meta);
+		unsigned int wlen;
+
+		wlen = LINE_LENGTH_WORDS_RAW(meta);
+		/* Check Boundary and prepare next iteration */
+		if (check_add_overflow(next, wlen, &next) ||
+		    next > payld_bytes / sizeof(u32)) {
+			trace_scmi_tlm_access(0, "MSG_OVERFLOW", 0, 0);
+			return;
+		}
+
+		de_id = le32_to_cpu(payld->id);
+		if (DATA_INVALID_RAW(meta)) {
+			trace_scmi_tlm_access(de_id, "MSG_INVALID", 0, 0);
+			continue;
+		}
+
+		if (LINE_TYPE_RAW(meta) != TDCF_DATA_LINE) {
+			trace_scmi_tlm_access(de_id, "MSG_BAD_TYPE", 0, 0);
+			continue;
+		}
+
+		if (USE_BLK_TS_RAW(meta)) {
+			trace_scmi_tlm_access(de_id, "MSG_BAD_USE_BLKTS", 0, 0);
+			continue;
+		}
+
+		de = xa_load(&ti->xa_des, de_id);
+		if (!de) {
+			trace_scmi_tlm_access(de_id, "MSG_DE_UNKNOWN", 0, 0);
+			continue;
+		}
+
+		tde = to_tde(de);
+		guard(mutex)(&tde->mtx);
+		if (!de->enabled) {
+			trace_scmi_tlm_access(de_id, "MSG_DE_DISABLED", 0, 0);
+			continue;
+		}
+
+		tde->cached_msg = cacheable;
+
+		sample.val = LINE_DATA_GET_RAW(&payld->tsl);
+		sample.tstamp = HAS_LINE_EXT_RAW(meta) &&
+			LINE_TS_VALID_RAW(meta) ? LINE_TSTAMP_GET_RAW(&payld->tsl) : 0;
+
+		/* Update the cache holding the TDE mutex */
+		scmi_telemetry_tde_cache_update(tde, &sample, NULL);
+
+		trace_scmi_tlm_collect(sample.tstamp, de->info->id, sample.val,
+				       "MESSAGE");
+	}
+}
+
+static int scmi_telemetry_des_sample_get(const struct scmi_protocol_handle *ph,
+					 int grp_id, unsigned int *num_samples,
+					 struct scmi_telemetry_de_sample *samples)
+{
+	struct telemetry_info *ti = ph->get_priv(ph);
+	struct scmi_msg_tlm_config_set *msg;
+	struct scmi_xfer *t;
+	bool is_group;
+	u32 control;
+	int ret;
+
+	if (!ti->info.enabled || !num_samples || !samples ||
+	    !ti->info.single_read_support)
+		return -EINVAL;
+
+	is_group = grp_id != SCMI_TLM_GRP_INVALID;
+	if (is_group && grp_id >= ti->info.base.num_groups)
+		return -EINVAL;
+
+	ret = ph->xops->xfer_get_init(ph, TELEMETRY_CONFIG_SET,
+				      sizeof(*msg), 0, &t);
+	if (ret)
+		return ret;
+
+	msg = t->tx.buf;
+	msg->group_identifier = cpu_to_le32(grp_id);
+	control = FIELD_PREP(TELEMETRY_ENABLE_MSK, 1) |
+		  FIELD_PREP(TELEMETRY_MODE_MSK, TELEMETRY_MODE_SINGLE) |
+		  FIELD_PREP(TELEMETRY_SELECTOR_MSK, !is_group ?
+			     TELEMETRY_SELECTOR_ALL : TELEMETRY_SELECTOR_GROUP);
+
+	msg->control = cpu_to_le32(control);
+	msg->sampling_rate = 0;
+
+	ret = ph->xops->do_xfer_with_response(ph, t);
+	/*
+	 * PARTIAL_ERRORs are reported as -EBADMSG and related lines,
+	 * marked as DATA_INVALID, will be properly skipped by
+	 * scmi_telemetry_msg_payld_process.
+	 */
+	if (!ret || ret == -EBADMSG) {
+		struct scmi_msg_resp_telemetry_reading_complete *r = t->rx.buf;
+		u32 num_dwords;
+
+		if (ret == -EBADMSG)
+			trace_scmi_tlm_access(0, "BAD_SAMPLE_PARTIAL_ERROR", 0, 0);
+
+		if (t->rx.len < sizeof(*r))
+			return -EPROTO;
+
+		num_dwords = le32_to_cpu(r->num_dwords);
+		/* Update cached DEs values from payload */
+		if (num_dwords) {
+			size_t payld_sz = 0, dwords_sz;
+
+			if (check_mul_overflow(num_dwords, sizeof(r->array[0]), &dwords_sz) ||
+			    check_add_overflow(sizeof(*r), dwords_sz, &payld_sz) ||
+			    payld_sz > t->rx.len) {
+				dev_err(ph->dev,
+					"Malformed Telemetry delayed response - num_dwords:%u  payld_sz:%zd  rx_len:%zd\n",
+					num_dwords, payld_sz, t->rx.len);
+				ret = -EPROTO;
+				goto out;
+			}
+
+			scmi_telemetry_msg_payld_process(ti, num_dwords, r->array,
+							 payld_sz - sizeof(*r), false);
+		}
+
+		/* Scan and update SMHTIs and FCs */
+		scmi_telemetry_scan_update(ti);
+
+		/* Collect all last cached values, override any PARTIAL_ERROR */
+		ret = scmi_telemetry_samples_collect(ti, grp_id, num_samples,
+						     samples);
+	}
+
+out:
+	ph->xops->xfer_put(ph, t);
+
+	return ret;
+}
+
 static const struct scmi_telemetry_proto_ops tlm_proto_ops = {
 	.info_get = scmi_telemetry_info_get,
 	.de_lookup = scmi_telemetry_de_lookup,
@@ -4354,6 +4522,7 @@ static const struct scmi_telemetry_proto_ops tlm_proto_ops = {
 	.collection_configure = scmi_telemetry_collection_configure,
 	.de_data_read = scmi_telemetry_de_data_read,
 	.des_bulk_read = scmi_telemetry_des_bulk_read,
+	.des_sample_get = scmi_telemetry_des_sample_get,
 };
 
 /**
