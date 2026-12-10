@@ -82,6 +82,10 @@ struct scmi_tlm_setup {
  * @node: A node to link this in the list of all instances.
  * @tsp: A reference to the telemetry instance setup
  * @info: A reference to this instance SCMI Telemetry info data.
+ * @sessions_xa: An XArray holding sessions descriptors, indexed by per-process
+ *		 keys (@filp), that in turn contain the Telemetry events
+ *		 currently subscribed by this instance of the driver.
+ * @sessions_mtx: A mutex to protect sessions_xa
  * @dead_srcu: A SRCU to protect @dead
  * @dead: A boolean to indicate when the device has been unboud
  */
@@ -93,6 +97,11 @@ struct scmi_tlm_instance {
 	struct list_head node;
 	struct scmi_tlm_setup *tsp;
 	const struct scmi_telemetry_info *info;
+#define SCMI_TLM_EVT_XA_MIN	1
+#define scmi_evt_xa_limit	XA_LIMIT(SCMI_TLM_EVT_XA_MIN, UINT_MAX)
+	struct xarray sessions_xa;
+	/* Protect sessions_xa */
+	struct mutex sessions_mtx;
 	/* Protect dead */
 	struct srcu_struct dead_srcu;
 	bool dead;
@@ -109,6 +118,17 @@ struct scmi_tlm_shmti_ctx {
 
 #define to_shmti_ctx(c)	container_of(c, struct scmi_tlm_shmti_ctx, ref)
 
+struct scmi_tlm_registered_event {
+	enum scmi_telemetry_event type;
+	struct eventfd_ctx *ctx;
+};
+
+struct scmi_tlm_events_session {
+	struct xarray events_xa;
+	/* Protect events_xa */
+	struct mutex events_mtx;
+};
+
 static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 					     const struct scmi_telemetry_info *in)
 {
@@ -117,12 +137,16 @@ static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 	out->abi_features = SCMI_TLM_ABI_FEAT_UUID_LIST |
 		SCMI_TLM_ABI_FEAT_BATCH_STATE | SCMI_TLM_ABI_FEAT_BATCHED_CFG |
 		SCMI_TLM_ABI_FEAT_DE_TRACKING;
+	if (IS_ENABLED(CONFIG_EVENTFD))
+		out->abi_features |= SCMI_TLM_ABI_FEAT_EVENT;
 	export_uuid(out->primary_de_impl_version, &in->base.primary_revision);
 	out->num_des = in->base.num_des;
 	out->num_groups = 0;
 	out->num_intervals = in->base.num_intervals;
 	out->num_shmtis = in->base.num_shmtis;
 	out->features = in->reset_support ? SCMI_TLM_SCMI_SUPPORT_RESET : 0;
+	out->features |= in->continuous_update_support ?
+		SCMI_TLM_SCMI_SUPPORT_UPDATE_NOTIFICATION : 0;
 }
 
 static inline void
@@ -1074,6 +1098,153 @@ scmi_tlm_uuid_list_get_ioctl(const struct scmi_tlm_instance *ti,
 	return scmi_tlm_batch_finalize(uptr, &batch, uuids, NULL, batch_sz, 0);
 }
 
+static int scmi_tlm_event_subscribe(struct scmi_tlm_instance *ti,
+				    struct scmi_tlm_event *evt, void *key)
+{
+	struct scmi_tlm_events_session *session;
+	struct scmi_tlm_registered_event *revt;
+	struct eventfd_ctx *ctx;
+	u32 cookie;
+	int ret;
+
+	scoped_guard(mutex, &ti->sessions_mtx) {
+		session = xa_load(&ti->sessions_xa, (unsigned long)key);
+		if (!session) {
+			/*
+			 * Initialize a new session on first call.
+			 * Once created successfully initialized sessions are
+			 * freed only on final release.
+			 */
+			session = kzalloc_obj(*session);
+			if (!session)
+				return -ENOMEM;
+
+			/* Initialize inner with proper flags to support xa_alloc */
+			xa_init_flags(&session->events_xa, XA_FLAGS_ALLOC);
+			mutex_init(&session->events_mtx);
+			ret = xa_insert(&ti->sessions_xa, (unsigned long)key,
+					session, GFP_KERNEL);
+			if (ret) {
+				xa_destroy(&session->events_xa);
+				kfree(session);
+				return ret;
+			}
+		}
+	}
+
+	ctx = eventfd_ctx_fdget(evt->efd);
+	if (IS_ERR(ctx))
+		return PTR_ERR(ctx);
+
+	revt = kzalloc_obj(*revt);
+	if (!revt) {
+		eventfd_ctx_put(ctx);
+		return -ENOMEM;
+	}
+
+	guard(mutex)(&session->events_mtx);
+	revt->ctx = ctx;
+	revt->type = evt->type;
+	ret = xa_alloc(&session->events_xa, &cookie, revt,
+		       scmi_evt_xa_limit, GFP_KERNEL);
+	if (ret) {
+		eventfd_ctx_put(revt->ctx);
+		kfree(revt);
+		return ret;
+	}
+
+	ret = ti->tsp->ops->event_subscribe(ti->tsp->ph, revt->type, revt->ctx);
+	if (ret) {
+		xa_erase(&session->events_xa, cookie);
+		eventfd_ctx_put(revt->ctx);
+		kfree(revt);
+		return ret;
+	}
+
+	/* Return the allocated cookie */
+	evt->cookie = cookie;
+
+	/* Get hold of the instance */
+	get_device(&ti->dev);
+
+	return 0;
+}
+
+static int scmi_tlm_event_unsubscribe(struct scmi_tlm_instance *ti,
+				      struct scmi_tlm_event *evt, void *key)
+{
+	struct scmi_tlm_events_session *session;
+	struct scmi_tlm_registered_event *revt;
+	int ret;
+
+	if (!evt->cookie)
+		return -EINVAL;
+
+	scoped_guard(mutex, &ti->sessions_mtx) {
+		session = xa_load(&ti->sessions_xa, (unsigned long)key);
+		if (!session)
+			return -ENODEV;
+	}
+
+	guard(mutex)(&session->events_mtx);
+	revt = xa_load(&session->events_xa, evt->cookie);
+	if (!revt)
+		return -ENODEV;
+
+	if (revt->type != evt->type)
+		return -EINVAL;
+
+	ret = ti->tsp->ops->event_unsubscribe(ti->tsp->ph, revt->type, revt->ctx);
+	if (ret)
+		return ret;
+
+	/* Clean up the registered event ONLY once successfully unsubscribed */
+	xa_erase(&session->events_xa, evt->cookie);
+	eventfd_ctx_put(revt->ctx);
+	kfree(revt);
+
+	put_device(&ti->dev);
+
+	return 0;
+}
+
+static long scmi_tlm_event_subscribe_ioctl(struct scmi_tlm_instance *ti,
+					   unsigned long arg, void *session)
+{
+	void __user *uptr = (void __user *)arg;
+	struct scmi_tlm_event evt = {};
+	int ret;
+
+	if (copy_from_user(&evt, uptr, sizeof(evt)))
+		return -EFAULT;
+
+	if (evt.pad || evt.reserved)
+		return -EINVAL;
+
+	/* Reject unknown event types */
+	if (evt.type > SCMI_TLM_EVT_LAST)
+		return -ENODEV;
+
+	if (!evt.cookie) {
+		/* Register a per-session new event, returning new cookie */
+		ret = scmi_tlm_event_subscribe(ti, &evt, session);
+		if (ret)
+			return ret;
+
+		if (copy_to_user(uptr, &evt, sizeof(evt))) {
+			scmi_tlm_event_unsubscribe(ti, &evt, session);
+			return -EFAULT;
+		}
+	} else {
+		/* DE-Register if existent, put context */
+		ret = scmi_tlm_event_unsubscribe(ti, &evt, session);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 static long scmi_tlm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 				    unsigned long arg)
 {
@@ -1132,7 +1303,7 @@ static long scmi_tlm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 	case SCMI_TLM_GET_UUID_LIST:
 		return scmi_tlm_uuid_list_get_ioctl(ti, arg);
 	case SCMI_TLM_EVENT_SUBSCRIBE:
-		return -EOPNOTSUPP;
+		return scmi_tlm_event_subscribe_ioctl(ti, arg, filp);
 	default:
 		return -ENOTTY;
 	}
@@ -1155,17 +1326,78 @@ static int scmi_tlm_open(struct inode *ino, struct file *filp)
 	return nonseekable_open(ino, filp);
 }
 
+static void
+scmi_tlm_events_session_unsubscribe(struct scmi_tlm_instance *ti,
+				    struct scmi_tlm_events_session *session)
+{
+	unsigned long cookie = SCMI_TLM_EVT_XA_MIN;
+	struct scmi_tlm_registered_event *revt;
+	struct device *dev = &ti->dev;
+
+	mutex_lock(&session->events_mtx);
+
+	/* Walk any still registered events and unsubscribe */
+	xa_for_each(&session->events_xa, cookie, revt) {
+		xa_erase(&session->events_xa, cookie);
+
+		/*
+		 * Unsubscribe pending events when a process has not cleaned up
+		 * properly on its own on exit. (or died)
+		 */
+		if (ti->tsp->ops->event_unsubscribe(ti->tsp->ph, revt->type, revt->ctx))
+			dev_warn(dev,
+				 "Failed to unsubscribe event type:%u cookie:%lu\n",
+				 revt->type, cookie);
+		else
+			dev_dbg(dev,
+				"Forcibly unsubscribed event type:%u cookie:%lu\n",
+				revt->type, cookie);
+
+		eventfd_ctx_put(revt->ctx);
+		kfree(revt);
+
+		/* Drop the per-subscribe reference */
+		put_device(&ti->dev);
+	}
+
+	xa_destroy(&session->events_xa);
+
+	mutex_unlock(&session->events_mtx);
+
+	kfree(session);
+}
+
 static int scmi_tlm_release(struct inode *ino, struct file *filp)
 {
 	struct scmi_tlm_instance *ti = filp->private_data;
+	struct scmi_tlm_events_session *session;
 	int idx;
 
+	/*
+	 * Once dead there is not so much to do: the residual events
+	 * subscriptions would have been already dropped during removal.
+	 * Just drop the device, but be aware that the device release
+	 * callback could free the srcu itself.
+	 */
 	idx = srcu_read_lock(&ti->dead_srcu);
 	if (READ_ONCE(ti->dead)) {
 		srcu_read_unlock(&ti->dead_srcu, idx);
 		put_device(&ti->dev);
 		return -ENODEV;
 	}
+
+	/* Any events at all for this session ?*/
+	mutex_lock(&ti->sessions_mtx);
+	session = xa_erase(&ti->sessions_xa, (unsigned long)filp);
+	mutex_unlock(&ti->sessions_mtx);
+	/*
+	 * Any STILL subscribed event is cleaned-up here at the final release:
+	 * this adddresses the case in which a userspace application had not
+	 * properly unsubscribed OR died unexpectedly.
+	 */
+	if (session)
+		scmi_tlm_events_session_unsubscribe(ti, session);
+
 	srcu_read_unlock(&ti->dead_srcu, idx);
 
 	put_device(&ti->dev);
@@ -1211,6 +1443,9 @@ scmi_tlm_instance_init(struct scmi_device *sdev,
 	ti->tsp = no_free_ptr(tsp);
 
 	ti->id = instance_id;
+	/* Keep track of events via per-process sessions */
+	xa_init(&ti->sessions_xa);
+	mutex_init(&ti->sessions_mtx);
 
 	return no_free_ptr(ti);
 }
@@ -1298,7 +1533,9 @@ err_dev:
 
 static void scmi_telemetry_remove(struct scmi_device *sdev)
 {
+	struct scmi_tlm_events_session *session;
 	struct scmi_tlm_instance *ti;
+	unsigned long index;
 
 	ti = dev_get_drvdata(&sdev->dev);
 	if (!ti)
@@ -1310,6 +1547,17 @@ static void scmi_telemetry_remove(struct scmi_device *sdev)
 
 	/* Inhibit future opens */
 	cdev_device_del(&ti->cdev, &ti->dev);
+	/*
+	 * Drop any residual session and related events if unbind happened whiel
+	 * some event fds were still open.
+	 */
+	mutex_lock(&ti->sessions_mtx);
+	xa_for_each(&ti->sessions_xa, index, session) {
+		xa_erase(&ti->sessions_xa, index);
+		/* Force any event unsubscribe...protocol is still alive */
+		scmi_tlm_events_session_unsubscribe(ti, session);
+	}
+	mutex_unlock(&ti->sessions_mtx);
 
 	put_device(&ti->dev);
 }
