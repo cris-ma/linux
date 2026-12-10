@@ -137,17 +137,19 @@ static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 	out->abi_features = SCMI_TLM_ABI_FEAT_UUID_LIST |
 		SCMI_TLM_ABI_FEAT_BATCH_STATE | SCMI_TLM_ABI_FEAT_BATCHED_CFG |
 		SCMI_TLM_ABI_FEAT_DE_TRACKING | SCMI_TLM_ABI_FEAT_RESET |
-		SCMI_TLM_ABI_FEAT_SINGLE_SAMPLE;
+		SCMI_TLM_ABI_FEAT_SINGLE_SAMPLE | SCMI_TLM_ABI_FEAT_GROUPS;
 	if (IS_ENABLED(CONFIG_EVENTFD))
 		out->abi_features |= SCMI_TLM_ABI_FEAT_EVENT;
 	export_uuid(out->primary_de_impl_version, &in->base.primary_revision);
 	out->num_des = in->base.num_des;
-	out->num_groups = 0;
+	out->num_groups = in->base.num_groups;
 	out->num_intervals = in->base.num_intervals;
 	out->num_shmtis = in->base.num_shmtis;
 	out->features = in->reset_support ? SCMI_TLM_SCMI_SUPPORT_RESET : 0;
 	out->features |= in->single_read_support ?
 		SCMI_TLM_SCMI_SUPPORT_SINGLE_SAMPLE : 0;
+	out->features |= in->per_group_config_support ?
+		SCMI_TLM_SCMI_SUPPORT_GROUP_CONFIG : 0;
 	out->features |= in->continuous_update_support ?
 		SCMI_TLM_SCMI_SUPPORT_UPDATE_NOTIFICATION : 0;
 }
@@ -172,7 +174,7 @@ static inline void scmi_tlm_to_uapi_de_info(struct scmi_tlm_de_info *out,
 					    struct scmi_telemetry_de_info *in)
 {
 	out->id = in->id;
-	out->grp_id = 0;
+	out->grp_id = in->grp_id;
 	out->data_sz = in->data_sz;
 	out->type = in->type;
 	out->unit = in->unit;
@@ -182,7 +184,8 @@ static inline void scmi_tlm_to_uapi_de_info(struct scmi_tlm_de_info *out,
 	out->compo_instance_id = in->compo_instance_id;
 	out->compo_type = in->compo_type;
 	out->persistent = !!in->persistent;
-	out->flags = 0;
+	out->flags = in->grp_id != SCMI_TLM_GRP_INVALID ?
+		SCMI_TLM_DEINFO_GROUP : 0;
 	out->pad[0] = 0;
 	out->pad[1] = 0;
 	out->pad2 = 0;
@@ -196,6 +199,37 @@ scmi_tlm_to_uapi_des_items(unsigned int num_des,
 {
 	for (int i = 0; i < num_des; i++)
 		scmi_tlm_to_uapi_de_info(&des[i], &in->dei_store[i]);
+}
+
+static inline void scmi_tlm_to_uapi_grp_info(struct scmi_tlm_grp_info *out,
+					     struct scmi_telemetry_grp_info *in)
+{
+	out->grp_id = in->grp_id;
+	out->num_des = in->num_des;
+	out->num_intervals = in->num_intervals;
+	out->pad = 0;
+}
+
+static inline void
+scmi_tlm_to_uapi_grps_list(unsigned int num_groups,
+			   const struct scmi_telemetry_res_info *in,
+			   struct scmi_tlm_grp_info *ginfo)
+{
+	struct scmi_tlm_grp_info *out_ginfo = ginfo;
+
+	for (int i = 0; i < num_groups; i++)
+		scmi_tlm_to_uapi_grp_info(&out_ginfo[i], &in->grps_store[i]);
+}
+
+static inline void
+scmi_tlm_to_uapi_composing_des(struct scmi_tlm_grp_desc *out,
+			       const struct scmi_telemetry_res_info *in,
+			       u32 *composing_des)
+{
+	struct scmi_telemetry_group *grp = &in->grps[out->grp_id];
+
+	for (int i = 0; i < out->num_des; i++)
+		composing_des[i] = in->des[grp->des[i]]->info->id;
 }
 
 /**
@@ -261,7 +295,6 @@ scmi_tlm_abi_info_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long ar
 static long
 scmi_tlm_config_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
 {
-	unsigned int active = ti->info->active_update_interval;
 	void __user *uptr = (void __user *)arg;
 	struct scmi_tlm_config cfg;
 
@@ -271,12 +304,29 @@ scmi_tlm_config_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
 	if (cfg.pad || cfg.reserved || cfg.flags & ~SCMI_TLM_CONFIG_FLAGS)
 		return -EINVAL;
 
-	if (SCMI_TLM_CONFIG_IS_GROUP(cfg.flags))
-		return -EOPNOTSUPP;
+	if (!(SCMI_TLM_CONFIG_IS_GROUP(cfg.flags))) {
+		unsigned int active = ti->info->active_update_interval;
 
-	cfg.enable = !!ti->info->enabled;
-	cfg.active.secs = SCMI_TLM_GET_UPDATE_INTERVAL_SECS(active);
-	cfg.active.exp = SCMI_TLM_GET_UPDATE_INTERVAL_EXP(active);
+		cfg.enable = !!ti->info->enabled;
+		cfg.active.secs = SCMI_TLM_GET_UPDATE_INTERVAL_SECS(active);
+		cfg.active.exp = SCMI_TLM_GET_UPDATE_INTERVAL_EXP(active);
+	} else {
+		const struct scmi_telemetry_res_info *rinfo;
+		struct scmi_telemetry_group *grp;
+		unsigned int active;
+
+		rinfo = scmi_telemetry_res_info_get(ti->tsp);
+		if (cfg.grp_id >= rinfo->num_groups)
+			return -EINVAL;
+
+		grp = &rinfo->grps[cfg.grp_id];
+		active = grp->active_update_interval;
+
+		cfg.enable = grp->enabled;
+		cfg.t_enable = grp->tstamp_enabled;
+		cfg.active.secs = SCMI_TLM_GET_UPDATE_INTERVAL_SECS(active);
+		cfg.active.exp = SCMI_TLM_GET_UPDATE_INTERVAL_EXP(active);
+	}
 
 	if (copy_to_user(uptr, &cfg, sizeof(cfg)))
 		return -EFAULT;
@@ -304,8 +354,8 @@ scmi_tlm_config_set_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
 	void __user *uptr = (void __user *)arg;
 	struct scmi_tlm_setup *tsp = ti->tsp;
 	struct scmi_tlm_config cfg;
+	bool ena, t_ena, is_group;
 	unsigned int active;
-	bool ena;
 
 	if (copy_from_user(&cfg, uptr, sizeof(cfg)))
 		return -EFAULT;
@@ -313,14 +363,36 @@ scmi_tlm_config_set_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
 	if (cfg.pad || cfg.reserved || cfg.flags & ~SCMI_TLM_CONFIG_FLAGS)
 		return -EINVAL;
 
-	if (SCMI_TLM_CONFIG_IS_GROUP(cfg.flags))
-		return -EOPNOTSUPP;
-
+	is_group = SCMI_TLM_CONFIG_IS_GROUP(cfg.flags);
 	if (scmi_tlm_build_active_interval(&cfg.active, &active))
 		return -EINVAL;
 
+	/*
+	 * Bailout when attempting to set sampling for a group when the
+	 * platform does NOT support per-group configuration.
+	 */
+	if (is_group && !ti->info->per_group_config_support && active)
+		return -EOPNOTSUPP;
+
 	ena = !!cfg.enable;
-	cfg.grp_id = SCMI_TLM_GRP_INVALID;
+	t_ena = !!cfg.t_enable;
+	if (!is_group) {
+		cfg.grp_id = SCMI_TLM_GRP_INVALID;
+	} else {
+		int ret;
+
+		ret = tsp->ops->state_set(tsp->ph, true, cfg.grp_id, &ena, &t_ena,
+					  NULL, NULL, NULL);
+		if (ret)
+			return ret;
+	}
+
+	/*
+	 * Nothing more to do when setting the configuration for groups
+	 * that do not support per-group configuration.
+	 */
+	if (is_group && !ti->info->per_group_config_support)
+		return 0;
 
 	return tsp->ops->collection_configure(tsp->ph, cfg.grp_id, &ena, &active, NULL);
 }
@@ -341,10 +413,20 @@ scmi_tlm_intervals_get_ioctl(const struct scmi_tlm_instance *ti,
 	    ivs.reserved || ivs.flags & ~SCMI_TLM_INTERV_FLAGS)
 		return -EINVAL;
 
-	if (SCMI_TLM_INTERV_IS_GROUP(ivs.flags))
-		return -EOPNOTSUPP;
+	if (!SCMI_TLM_INTERV_IS_GROUP(ivs.flags)) {
+		tlm_ivs = ti->info->intervals;
+	} else {
+		const struct scmi_telemetry_res_info *rinfo;
 
-	tlm_ivs = ti->info->intervals;
+		if (!ti->info->per_group_config_support)
+			return -EOPNOTSUPP;
+
+		rinfo = scmi_telemetry_res_info_get(ti->tsp);
+		if (ivs.grp_id >= rinfo->num_groups)
+			return -EINVAL;
+
+		tlm_ivs = rinfo->grps[ivs.grp_id].intervals;
+	}
 
 	/* Return max interval on zero-query */
 	if (!ivs.num_intervals) {
@@ -721,6 +803,99 @@ scmi_tlm_de_value_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long ar
 	return 0;
 }
 
+static long
+scmi_tlm_grp_info_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
+{
+	const struct scmi_telemetry_res_info *rinfo;
+	void __user *uptr = (void __user *)arg;
+	struct scmi_tlm_grp_info ginfo;
+
+	if (copy_from_user(&ginfo, uptr, sizeof(ginfo)))
+		return -EFAULT;
+
+	if (ginfo.pad || ginfo.reserved)
+		return -EINVAL;
+
+	rinfo = scmi_telemetry_res_info_get(ti->tsp);
+	if (ginfo.grp_id >= rinfo->num_groups)
+		return -EINVAL;
+
+	scmi_tlm_to_uapi_grp_info(&ginfo, &rinfo->grps_store[ginfo.grp_id]);
+	if (copy_to_user(uptr, &ginfo, sizeof(ginfo)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long
+scmi_tlm_grp_desc_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
+{
+	const struct scmi_telemetry_res_info *rinfo;
+	void __user *uptr = (void __user *)arg;
+	struct scmi_tlm_grp_desc gdesc;
+	size_t composing_sz;
+
+	if (copy_from_user(&gdesc, uptr, sizeof(gdesc)))
+		return -EFAULT;
+
+	if (gdesc.reserved)
+		return -EINVAL;
+
+	rinfo = scmi_telemetry_res_info_get(ti->tsp);
+	if (gdesc.grp_id >= rinfo->num_groups)
+		return -EINVAL;
+
+	/* Reject only oversized output buffers */
+	if (gdesc.num_des > rinfo->grps_store[gdesc.grp_id].num_des)
+		return -ENOSPC;
+
+	composing_sz = array_size(gdesc.num_des, sizeof(u32));
+	if (composing_sz == SIZE_MAX)
+		return -EOVERFLOW;
+
+	/* A local scratch buffer... */
+	u32 *composing_des __free(kvfree) = kvzalloc(composing_sz, GFP_KERNEL);
+	if (!composing_des)
+		return -ENOMEM;
+
+	/* Passing the array as a param avoids dancing with uptr->intervals */
+	scmi_tlm_to_uapi_composing_des(&gdesc, rinfo, composing_des);
+	if (copy_to_user(u64_to_user_ptr(gdesc.composing_des), composing_des,
+			 composing_sz))
+		return -EFAULT;
+
+	if (copy_to_user(uptr, &gdesc, sizeof(gdesc)))
+		return -EFAULT;
+
+	return 0;
+}
+
+static long
+scmi_tlm_grps_list_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long arg)
+{
+	struct scmi_tlm_grp_info *ginfo __free(kvfree) = NULL;
+	const struct scmi_telemetry_res_info *rinfo;
+	void __user *uptr = (void __user *)arg;
+	struct scmi_tlm_batch batch = {};
+	size_t batch_sz;
+	int ret;
+
+	rinfo = scmi_telemetry_res_info_get(ti->tsp);
+	ret = scmi_tlm_batch_initialize(uptr, &batch, sizeof(*ginfo),
+					rinfo->num_groups, (void **)&ginfo,
+					&batch_sz, NULL, NULL);
+	if (ret)
+		return ret;
+
+	/* Passing the array as a param avoids dancing with uptr->intervals */
+	if (batch.num_items)
+		scmi_tlm_to_uapi_grps_list(batch.num_items, rinfo, ginfo);
+	else
+		batch.num_items = rinfo->num_groups;
+
+	return scmi_tlm_batch_finalize(uptr, &batch, ginfo, NULL, batch_sz, 0);
+}
+
 static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 				    unsigned long arg, bool single)
 {
@@ -738,18 +913,27 @@ static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 	    bulk.flags & ~SCMI_TLM_READ_FLAGS)
 		return -EINVAL;
 
-	if (SCMI_TLM_READ_IS_GROUP(bulk.flags))
-		return -EOPNOTSUPP;
-
 	/* Check that a reasonably sized buffer has been requested */
 	rinfo = scmi_telemetry_res_info_get(tsp);
 	if (bulk.num_samples > rinfo->num_des)
 		return -E2BIG;
 
-	grp_id = SCMI_TLM_GRP_INVALID;
+	if (!SCMI_TLM_READ_IS_GROUP(bulk.flags)) {
+		grp_id = SCMI_TLM_GRP_INVALID;
+	} else {
+		if (bulk.grp_id >= rinfo->num_groups)
+			return -EINVAL;
+
+		grp_id = bulk.grp_id;
+	}
+
 	/* Return max samples on zero-query */
 	if (!bulk.num_samples) {
-		bulk.num_samples = rinfo->num_des;
+		if (!SCMI_TLM_READ_IS_GROUP(bulk.flags))
+			bulk.num_samples = rinfo->num_des;
+		else
+			bulk.num_samples = rinfo->grps[grp_id].info->num_des;
+
 		if (copy_to_user(uptr, &bulk, sizeof(bulk)))
 			return -EFAULT;
 
@@ -1297,6 +1481,12 @@ static long scmi_tlm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 		if (writable)
 			return scmi_tlm_all_de_config_set_ioctl(ti, arg);
 		break;
+	case SCMI_TLM_GET_GRP_LIST:
+		return scmi_tlm_grps_list_get_ioctl(ti, arg);
+	case SCMI_TLM_GET_GRP_INFO:
+		return scmi_tlm_grp_info_get_ioctl(ti, arg);
+	case SCMI_TLM_GET_GRP_DESC:
+		return scmi_tlm_grp_desc_get_ioctl(ti, arg);
 	case SCMI_TLM_SINGLE_READ:
 		return scmi_tlm_des_read_ioctl(ti, arg, true);
 	case SCMI_TLM_BULK_READ:
