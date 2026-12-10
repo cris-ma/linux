@@ -136,7 +136,8 @@ static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 	out->abi_version = SCMI_TLM_CURRENT_ABI_VERSION;
 	out->abi_features = SCMI_TLM_ABI_FEAT_UUID_LIST |
 		SCMI_TLM_ABI_FEAT_BATCH_STATE | SCMI_TLM_ABI_FEAT_BATCHED_CFG |
-		SCMI_TLM_ABI_FEAT_DE_TRACKING | SCMI_TLM_ABI_FEAT_RESET;
+		SCMI_TLM_ABI_FEAT_DE_TRACKING | SCMI_TLM_ABI_FEAT_RESET |
+		SCMI_TLM_ABI_FEAT_SINGLE_SAMPLE;
 	if (IS_ENABLED(CONFIG_EVENTFD))
 		out->abi_features |= SCMI_TLM_ABI_FEAT_EVENT;
 	export_uuid(out->primary_de_impl_version, &in->base.primary_revision);
@@ -145,6 +146,8 @@ static inline void scmi_tlm_to_uapi_abi_info(struct scmi_tlm_abi_info *out,
 	out->num_intervals = in->base.num_intervals;
 	out->num_shmtis = in->base.num_shmtis;
 	out->features = in->reset_support ? SCMI_TLM_SCMI_SUPPORT_RESET : 0;
+	out->features |= in->single_read_support ?
+		SCMI_TLM_SCMI_SUPPORT_SINGLE_SAMPLE : 0;
 	out->features |= in->continuous_update_support ?
 		SCMI_TLM_SCMI_SUPPORT_UPDATE_NOTIFICATION : 0;
 }
@@ -719,7 +722,7 @@ scmi_tlm_de_value_get_ioctl(const struct scmi_tlm_instance *ti, unsigned long ar
 }
 
 static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
-				    unsigned long arg)
+				    unsigned long arg, bool single)
 {
 	const struct scmi_telemetry_res_info *rinfo;
 	void __user *uptr = (void __user *)arg;
@@ -758,8 +761,12 @@ static long scmi_tlm_des_read_ioctl(const struct scmi_tlm_instance *ti,
 	if (!samples)
 		return -ENOMEM;
 
-	ret = tsp->ops->des_bulk_read(tsp->ph, grp_id,
-				      &bulk.num_samples, samples);
+	if (!single)
+		ret = tsp->ops->des_bulk_read(tsp->ph, grp_id,
+					      &bulk.num_samples, samples);
+	else
+		ret = tsp->ops->des_sample_get(tsp->ph, grp_id,
+					       &bulk.num_samples, samples);
 	if (ret)
 		return ret;
 
@@ -1290,16 +1297,10 @@ static long scmi_tlm_unlocked_ioctl(struct file *filp, unsigned int cmd,
 		if (writable)
 			return scmi_tlm_all_de_config_set_ioctl(ti, arg);
 		break;
-	case SCMI_TLM_GET_GRP_LIST:
-		return -EOPNOTSUPP;
-	case SCMI_TLM_GET_GRP_INFO:
-		return -EOPNOTSUPP;
-	case SCMI_TLM_GET_GRP_DESC:
-		return -EOPNOTSUPP;
 	case SCMI_TLM_SINGLE_READ:
-		return -EOPNOTSUPP;
+		return scmi_tlm_des_read_ioctl(ti, arg, true);
 	case SCMI_TLM_BULK_READ:
-		return scmi_tlm_des_read_ioctl(ti, arg);
+		return scmi_tlm_des_read_ioctl(ti, arg, false);
 	case SCMI_TLM_BATCH_READ:
 		return scmi_tlm_des_batch_read_ioctl(ti, arg);
 	case SCMI_TLM_GET_SHMTI_LIST:
