@@ -11,6 +11,7 @@
 #include <linux/compiler_types.h>
 #include <linux/completion.h>
 #include <linux/debugfs.h>
+#include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/err.h>
 #include <linux/fs.h>
@@ -18,7 +19,7 @@
 #include <linux/hashtable.h>
 #include <linux/jhash.h>
 #include <linux/io.h>
-#include <linux/delay.h>
+#include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -26,6 +27,7 @@
 #include <linux/refcount.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
+#include <linux/sprintf.h>
 #include <linux/string.h>
 #include <linux/time.h>
 #include <linux/uuid.h>
@@ -210,6 +212,11 @@ enum scan_mode {
 	SCAN_UPDATE,	/* Update also location offset */
 };
 
+struct fc_line {
+	__le32 data_low;
+	__le32 data_high;
+};
+
 struct fc_tsline {
 	__le32 data_low;
 	__le32 data_high;
@@ -282,7 +289,9 @@ struct uuid_line {
 	_res;						\
 })
 
+#define BLK_TS_STAMP(f)		LINE_TSTAMP_GET(f)
 #define BLK_TS_STAMP_RAW(f)	LINE_TSTAMP_GET_RAW(f)
+#define BLK_TS_RATE(p)		PAYLD_ID(p)
 #define BLK_TS_RATE_RAW(p)	PAYLD_ID_RAW(p)
 
 enum tdcf_line_types {
@@ -299,7 +308,9 @@ struct payload {
 #define LINE_TYPE(x)		(LINE_TYPE_RAW(PAYLD_META(x)))
 #define IS_DATA_LINE(x)		(LINE_TYPE(x) == TDCF_DATA_LINE)
 #define IS_DATA_LINE_RAW(x)	(LINE_TYPE_RAW(x) == TDCF_DATA_LINE)
+#define IS_BLK_TS_LINE(x)	(LINE_TYPE(x) == TDCF_BLK_TS_LINE)
 #define IS_BLK_TS_LINE_RAW(x)	(LINE_TYPE_RAW(x) == TDCF_BLK_TS_LINE)
+#define IS_UUID_LINE(x)		(LINE_TYPE(x) == TDCF_UUID_LINE)
 #define USE_BLK_TS_RAW(m)	((m) & BIT(3))
 #define USE_BLK_TS(x)		(USE_BLK_TS_RAW(PAYLD_META(x)))
 #define HAS_LINE_EXT_RAW(m)	((m) & BIT(2))
@@ -316,14 +327,17 @@ struct payload {
 			USE_BLK_TS_RAW(m) || DATA_INVALID_RAW(m);	\
 	invalid;							\
 })
+#define	BLK_TS_INVALID(p)	BLK_TS_INVALID_RAW(PAYLD_META(p))
+
 #define	UUID_INVALID_RAW(m)						\
 ({									\
 	bool invalid;							\
 									\
-	invalid = LINE_TS_VALID_RAW(m) || USE_BLK_TS_RAW(m) ||		\
+	invalid = LINE_TS_VALID_RAW(m) || USE_BLK_TS_RAW(m) ||	\
 			DATA_INVALID_RAW(m) || !HAS_LINE_EXT_RAW(m);	\
 	invalid;							\
 })
+#define	UUID_INVALID(p)		UUID_INVALID_RAW(PAYLD_META(p))
 	__le32 id;
 	union {
 		struct line l;
@@ -452,6 +466,7 @@ struct scmi_telemetry_dbg_shmti {
 	})
 
 struct telemetry_info;
+
 struct telemetry_line {
 	enum tdcf_line_types type;
 	u32 last_magic;
