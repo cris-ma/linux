@@ -952,6 +952,8 @@ struct scmi_telemetry_info {
 	struct scmi_telemetry_base_info base;
 	struct scmi_telemetry_intervals *intervals;
 	struct scmi_telemetry_shmti_info **shmtis;
+	unsigned int num_uuids;
+	uuid_t * __rcu *uuids;
 };
 
 /**
