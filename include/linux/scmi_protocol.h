@@ -950,10 +950,12 @@ struct scmi_telemetry_info {
 	bool reset_support;
 	bool fc_support;
 	struct scmi_telemetry_base_info base;
+	unsigned int active_update_interval;
 	struct scmi_telemetry_intervals *intervals;
 	struct scmi_telemetry_shmti_info **shmtis;
 	unsigned int num_uuids;
 	uuid_t * __rcu *uuids;
+	bool enabled;
 };
 
 /**
@@ -964,9 +966,10 @@ struct scmi_telemetry_info {
  * @de_lookup: get a specific DE descriptor from the DE id.
  * @res_get: get a reference to the Telemetry resources descriptor.
  * @state_get: retrieve the specific DE state, if NULL returns the
- *	       cumulative state of all DEs. Global group state can be looked-up
- *	       directly from @scmi_telemetry_info via @info_get.
- * @state_set: enable/disable the specific DE or GROUP with or without timestamps.
+ *	       cumulative state of all DEs.
+ * @state_set: enable/disable the specific DE with or without timestamps.
+ * @collection_configure: choose a sampling rate and enable SHMTI/FC sampling
+ *			  for on demand collection via @de_data_read.
  */
 struct scmi_telemetry_proto_ops {
 	const struct scmi_telemetry_info *(*info_get)
@@ -981,6 +984,9 @@ struct scmi_telemetry_proto_ops {
 	int (*state_set)(const struct scmi_protocol_handle *ph,
 			 u32 id, const bool *enable, const bool *tstamp,
 			 u32 *sid, u32 *offset, uuid_t *uuid);
+	int (*collection_configure)(const struct scmi_protocol_handle *ph,
+				    const bool *enable,
+				    const unsigned int *update_interval);
 };
 
 /**
