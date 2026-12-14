@@ -93,15 +93,17 @@ struct scmi_msg_resp_tlm_de_descr {
 	struct scmi_de_desc desc[];
 };
 
-struct scmi_msg_telemetry_update_intervals {
+struct scmi_msg_tlm_update_intrvs {
 	__le32 index;
 	__le32 group_identifier;
-#define ALL_DES_SELECTOR	0x2
 	__le32 flags;
+#define ALL_DES_SELECTOR	0x2
 };
 
-struct scmi_msg_resp_telemetry_update_intervals {
+struct scmi_msg_resp_tlm_update_intrvs {
 	__le32 flags;
+#define INTERV_NUM_RETURNED(r)	(le32_get_bits((r)->flags, GENMASK(11, 0)))
+#define INTERV_NUM_REMAINING(r)	(le32_get_bits((r)->flags, GENMASK(31, 16)))
 #define INTERVALS_DISCRETE(x)	(le32_get_bits((x), BIT(12)) == 0)
 	__le32 intervals[];
 };
@@ -643,28 +645,28 @@ static int scmi_telemetry_de_descriptors_get(struct telemetry_info *ti)
 
 struct scmi_tlm_ivl_priv {
 	struct scmi_telemetry_intervals **intrvs;
-	unsigned int flags;
+	u32 flags;
 };
 
 static void iter_intervals_prepare_message(void *message,
 					   unsigned int desc_index,
 					   const void *priv)
 {
-	struct scmi_msg_telemetry_update_intervals *msg = message;
+	struct scmi_msg_tlm_update_intrvs *msg = message;
 	const struct scmi_tlm_ivl_priv *p = priv;
 
 	msg->index = cpu_to_le32(desc_index);
 	msg->group_identifier = SCMI_TLM_GRP_INVALID;
-	msg->flags = cpu_to_le32(FIELD_PREP(GENMASK(3, 0), p->flags));
+	msg->flags = cpu_to_le32(p->flags);
 }
 
 static int iter_intervals_update_state(struct scmi_iterator_state *st,
 				       const void *response, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_update_intervals *r = response;
+	const struct scmi_msg_resp_tlm_update_intrvs *r = response;
 
-	st->num_returned = le32_get_bits(r->flags, GENMASK(11, 0));
-	st->num_remaining = le32_get_bits(r->flags, GENMASK(31, 16));
+	st->num_returned = INTERV_NUM_RETURNED(r);
+	st->num_remaining = INTERV_NUM_REMAINING(r);
 
 	if (st->rx_len < (sizeof(*r) + sizeof(r->intervals[0]) * st->num_returned))
 		return -EINVAL;
@@ -704,13 +706,12 @@ iter_intervals_process_response(const struct scmi_protocol_handle *ph,
 				const void *response,
 				struct scmi_iterator_state *st, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_update_intervals *r = response;
+	const struct scmi_msg_resp_tlm_update_intrvs *r = response;
 	struct scmi_tlm_ivl_priv *p = priv;
 	struct scmi_telemetry_intervals *intrvs = *p->intrvs;
 	unsigned int idx = st->loop_idx;
 
-	intrvs->update_intervals[st->desc_index + idx] =
-		le32_to_cpu(r->intervals[idx]);
+	intrvs->update_intervals[st->desc_index + idx] = le32_to_cpu(r->intervals[idx]);
 
 	return 0;
 }
@@ -736,8 +737,7 @@ scmi_tlm_enumerate_update_intervals(struct telemetry_info *ti,
 
 	iter = ph->hops->iter_response_init(ph, &ops, 0,
 		TELEMETRY_LIST_UPDATE_INTERVALS,
-		sizeof(struct scmi_msg_telemetry_update_intervals),
-		&ipriv);
+		sizeof(struct scmi_msg_tlm_update_intrvs), &ipriv);
 	if (IS_ERR(iter))
 		return PTR_ERR(iter);
 
