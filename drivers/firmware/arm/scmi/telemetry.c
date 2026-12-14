@@ -7,6 +7,7 @@
 
 #include <linux/atomic.h>
 #include <linux/bitfield.h>
+#include <linux/build_bug.h>
 #include <linux/compiler_types.h>
 #include <linux/completion.h>
 #include <linux/device.h>
@@ -26,6 +27,8 @@
 #define SCMI_PROTOCOL_SUPPORTED_VERSION		0x10000
 
 #define SCMI_TLM_DE_IMPL_NUM_DWORDS	4
+#define SCMI_DE_MIN_SZ			8
+#define SCMI_DE_TSTAMP_SZ		8
 
 /* An enum listing the protocol specific commands definitions */
 enum scmi_telemetry_protocol_cmd {
@@ -83,8 +86,10 @@ struct scmi_de_desc {
 	__le32 de_attributes_3;
 };
 
-struct scmi_msg_resp_telemetry_de_description {
+struct scmi_msg_resp_tlm_de_descr {
 	__le32 num_desc;	/* This does NOT count desc[] by the spec */
+#define DES_NUM_RETURNED(r)	(le32_get_bits((r)->num_desc, GENMASK(15, 0)))
+#define DES_NUM_REMAINING(r)	(le32_get_bits((r)->num_desc, GENMASK(31, 16)))
 	struct scmi_de_desc desc[];
 };
 
@@ -107,13 +112,22 @@ struct telemetry_de {
 	void __iomem *base;
 	u32 sid;
 	u32 offset;
-	/* NOTE THAT DE data_sz is registered in scmi_telemetry_de */
 	u32 fc_size;
 	struct list_head item;
 	struct scmi_telemetry_de de;
-	/* Protect last_val/ts/magic accesses - MUST BE KEPT LAST */
+	/* Protect TDE data members */
 	struct mutex mtx;
 };
+
+/*
+ * Field 'mtx' MUST be kept LAST since all preceding fields will be zereod on
+ * re-initialization
+ */
+#define TDE_MTX_OFFSET		offsetof(struct telemetry_de, mtx)
+#define TDE_MTX_ALIGNED_OFFSETOF_END							\
+	ALIGN(offsetofend(struct telemetry_de, mtx), __alignof__(struct telemetry_de))
+static_assert(TDE_MTX_ALIGNED_OFFSETOF_END == sizeof(struct telemetry_de),
+	      "mtx must remain the final member");
 
 #define to_tde(d)	container_of(d, struct telemetry_de, de)
 
@@ -184,7 +198,7 @@ static void scmi_telemetry_free_tde_put(struct telemetry_info *ti,
 	/* Save clear and restore */
 	info = tde->de.info;
 	memset(info, 0, sizeof(*info));
-	memset(tde, 0, offsetof(struct telemetry_de, mtx));
+	memset(tde, 0, TDE_MTX_OFFSET);
 	tde->de.info = info;
 
 	scmi_telemetry_free_tdes_add(ti, tde);
@@ -228,16 +242,19 @@ static int scmi_telemetry_tde_register(struct telemetry_info *ti,
 
 	/* Get rinfo without triggering a recursive enumeration */
 	rinfo = __scmi_telemetry_resources_get(ti);
-
 	if (rinfo->num_des >= ti->info.base.num_des) {
-		ret = -ENOSPC;
-		goto err;
+		dev_err(ti->ph->dev, "No space to register TDE for ID:0x%08X\n",
+			tde->de.info->id);
+		return -ENOSPC;
 	}
 
 	/* Store DE pointer by de_id ... */
 	ret = xa_insert(&ti->xa_des, tde->de.info->id, &tde->de, GFP_KERNEL);
-	if (ret)
-		goto err;
+	if (ret) {
+		dev_err(ti->ph->dev, "Cannot register TDE for ID:0x%08X - ret:%d\n",
+			tde->de.info->id, ret);
+		return ret;
+	}
 
 	/* Add to FastChannels list */
 	if (tde->de.fc_support)
@@ -249,17 +266,11 @@ static int scmi_telemetry_tde_register(struct telemetry_info *ti,
 	smp_store_release(&rinfo->num_des, rinfo->num_des + 1);
 
 	return 0;
-
-err:
-	dev_err(ti->ph->dev, "Cannot register TDE for ID:0x%08X - ret:%d\n",
-		tde->de.info->id, ret);
-
-	return ret;
 }
 
 struct scmi_tlm_de_priv {
 	struct telemetry_info *ti;
-	void *next;
+	const void *next;
 	size_t rx_len;
 };
 
@@ -312,17 +323,17 @@ static void iter_tlm_prepare_message(void *message,
 static int iter_de_descr_update_state(struct scmi_iterator_state *st,
 				      const void *response, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_de_description *r = response;
+	const struct scmi_msg_resp_tlm_de_descr *r = response;
 	struct scmi_tlm_de_priv *p = priv;
 
-	st->num_returned = le32_get_bits(r->num_desc, GENMASK(15, 0));
-	st->num_remaining = le32_get_bits(r->num_desc, GENMASK(31, 16));
+	st->num_returned = DES_NUM_RETURNED(r);
+	st->num_remaining = DES_NUM_REMAINING(r);
 
 	if (st->rx_len < (sizeof(*r) + sizeof(r->desc[0]) * st->num_returned))
 		return -EINVAL;
 
 	/* Initialized to first descriptor and initial payload size */
-	p->next = (void *)r->desc;
+	p->next = r->desc;
 	p->rx_len = st->rx_len - sizeof(*r);
 
 	return 0;
@@ -340,9 +351,9 @@ static inline size_t scmi_telemetry_tde_var_size_calc(struct telemetry_de *tde)
 }
 
 static inline int
-scmi_telemetry_area_check(struct device *dev, const char *tag,
-			  u32 low, u32 high, u32 size,
-			  phys_addr_t *phys_addr, size_t *len)
+scmi_telemetry_area_safe_calc(struct device *dev, const char *tag,
+			      u32 low, u32 high, u32 size,
+			      phys_addr_t *phys_addr, size_t *len)
 {
 	u64 addr = ((u64)high << 32) | low;
 	phys_addr_t pa = (phys_addr_t)addr;
@@ -384,14 +395,15 @@ scmi_telemetry_fc_size_check(struct telemetry_de *tde, size_t size)
 {
 	size_t fc_size, fc_base_sz = tde->de.info->data_sz;
 
-	if (fc_base_sz < 8 || !size)
+	if (fc_base_sz < SCMI_DE_MIN_SZ || !size)
 		return -EINVAL;
 
 	if (check_add_overflow(fc_base_sz,
-			       tde->de.tstamp_support ? sizeof(u32) * 2 : 0,
+			       tde->de.tstamp_support ? SCMI_DE_TSTAMP_SZ : 0,
 			       &fc_size))
 		return -EOVERFLOW;
 
+	/* Ensure that the timestamp can fit too */
 	if (size < fc_size)
 		return -ENOSPC;
 
@@ -399,20 +411,20 @@ scmi_telemetry_fc_size_check(struct telemetry_de *tde, size_t size)
 }
 
 static int scmi_telemetry_tde_fastchannel_setup(struct device *dev,
-						struct telemetry_de *tde, void **next)
+						struct telemetry_de *tde,
+						const void **next)
 {
-	struct de_desc_fastchannel *dfc;
+	const struct de_desc_fastchannel *dfc = *next;
 	phys_addr_t phys_addr;
 	void __iomem *addr;
 	size_t size;
 	int ret;
 
-	dfc = *next;
-	ret = scmi_telemetry_area_check(dev, "FC",
-					le32_to_cpu(dfc->addr_low),
-					le32_to_cpu(dfc->addr_high),
-					le32_to_cpu(dfc->size),
-					&phys_addr, &size);
+	ret = scmi_telemetry_area_safe_calc(dev, "FC",
+					    le32_to_cpu(dfc->addr_low),
+					    le32_to_cpu(dfc->addr_high),
+					    le32_to_cpu(dfc->size),
+					    &phys_addr, &size);
 	if (ret)
 		return ret;
 
@@ -430,7 +442,6 @@ static int scmi_telemetry_tde_fastchannel_setup(struct device *dev,
 	tde->offset = 0;
 	tde->fc_size = size;
 
-	/* Variably sized depending on FC support */
 	*next += sizeof(*dfc);
 
 	return 0;
@@ -438,7 +449,7 @@ static int scmi_telemetry_tde_fastchannel_setup(struct device *dev,
 
 static int scmi_telemetry_de_descriptor_parse(struct telemetry_info *ti,
 					      struct telemetry_de *tde,
-					      void **next, size_t *rx_len)
+					      const void **next, size_t *rx_len)
 {
 	const struct scmi_de_desc *desc = *next;
 	struct device *dev = ti->ph->dev;
@@ -466,16 +477,15 @@ static int scmi_telemetry_de_descriptor_parse(struct telemetry_info *ti,
 	/* Update DE_DESCRIPTOR size for the next iteration */
 	*next += sizeof(*desc);
 
+	/* Bail-out early on size mismatch */
 	payld_sz += scmi_telemetry_tde_var_size_calc(tde);
 	if (*rx_len < payld_sz)
 		return -ENOSPC;
 
 	if (IS_TDE_TS_LINE(tde)) {
-		__le32 *line_ts_rate = *next;
+		const __le32 *line_ts_rate = *next;
 
 		tde->de.info->ts_rate = le32_to_cpu((*line_ts_rate));
-
-		/* Variably sized depending on TS support */
 		*next += sizeof(*line_ts_rate);
 	} else if (IS_TDE_TS_BLK(tde)) {
 		/* Setup default BLK TS value at first */
@@ -495,7 +505,6 @@ static int scmi_telemetry_de_descriptor_parse(struct telemetry_info *ti,
 		const char *de_name = *next;
 
 		strscpy(tde->de.info->name, de_name, SCMI_SHORT_NAME_MAX_SIZE);
-		/* Variably sized depending on name support */
 		*next += SCMI_SHORT_NAME_MAX_SIZE;
 	}
 
@@ -599,7 +608,6 @@ static int scmi_telemetry_de_descriptors_get(struct telemetry_info *ti)
 	};
 	struct scmi_tlm_de_priv tpriv = {
 		.ti = ti,
-		.next = NULL,
 	};
 	void *iter;
 	int ret;
@@ -645,7 +653,6 @@ scmi_telemetry_de_lookup(const struct scmi_protocol_handle *ph, u32 id)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
 
-	/* Trigger a full proper enumeration */
 	scmi_telemetry_resources_get(ph);
 
 	return xa_load(&ti->xa_des, id);
@@ -828,7 +835,7 @@ done:
  * @ti: A reference to the telemetry info descriptor for this instance
  *
  * Note that this allocates and initialize all the resources possibly needed
- * and then setups the @scmi_telemetry_resources_enumerate helper as the
+ * and then sets up the @scmi_telemetry_resources_enumerate helper as the
  * default method for the first call to ti->res_get(): this mechanism enables
  * the possibility of optionally implementing deferred enumeration policies
  * which optionally delay the discovery phase and related SCMI message exchanges
