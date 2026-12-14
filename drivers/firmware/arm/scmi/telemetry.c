@@ -64,8 +64,10 @@ struct scmi_shmti_desc {
 	__le32 flags;
 };
 
-struct scmi_msg_resp_telemetry_shmti_list {
+struct scmi_msg_resp_tlm_shmti_list {
 	__le32 num_shmti;
+#define SHMTI_NUM_RETURNED(r)	(le32_get_bits((r)->num_shmti, GENMASK(15, 0)))
+#define SHMTI_NUM_REMAINING(r)	(le32_get_bits((r)->num_shmti, GENMASK(31, 16)))
 	struct scmi_shmti_desc desc[];
 };
 
@@ -124,8 +126,6 @@ struct scmi_msg_resp_tlm_update_intrvs {
 
 /* TDCF */
 
-#define _I(__a)		(ioread32((void __iomem *)(__a)))
-
 struct prlg {
 	__le32 sign_start;
 #define SIGNATURE_START	0x5442474E	/* TBGN */
@@ -152,8 +152,8 @@ struct tdcf {
 /* An arbitrary upper bound to avoid crazy allocations driven by buggy FW */
 #define SHMTI_MAX_SIZE	SZ_64K
 
-#define TDCF_START_SIGNATURE(x)	(_I(&((x)->prlg.sign_start)))
-#define TDCF_END_SIGNATURE(e)	(_I(&((e)->sign_end)))
+#define TDCF_START_SIGNATURE(x)	(ioread32(&((x)->prlg.sign_start)))
+#define TDCF_END_SIGNATURE(e)	(ioread32(&((e)->sign_end)))
 
 struct telemetry_shmti;
 
@@ -861,10 +861,10 @@ scmi_telemetry_enumerate_common_intervals(struct telemetry_info *ti)
 static int iter_shmti_update_state(struct scmi_iterator_state *st,
 				   const void *response, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_shmti_list *r = response;
+	const struct scmi_msg_resp_tlm_shmti_list *r = response;
 
-	st->num_returned = le32_get_bits(r->num_shmti, GENMASK(15, 0));
-	st->num_remaining = le32_get_bits(r->num_shmti, GENMASK(31, 16));
+	st->num_returned = SHMTI_NUM_RETURNED(r);
+	st->num_remaining = SHMTI_NUM_REMAINING(r);
 
 	if (st->rx_len < (sizeof(*r) + sizeof(r->desc[0]) * st->num_returned))
 		return -EINVAL;
@@ -896,7 +896,7 @@ static int iter_shmti_process_response(const struct scmi_protocol_handle *ph,
 				       struct scmi_iterator_state *st,
 				       void *priv)
 {
-	const struct scmi_msg_resp_telemetry_shmti_list *r = response;
+	const struct scmi_msg_resp_tlm_shmti_list *r = response;
 	struct telemetry_info *ti = priv;
 	struct telemetry_shmti *shmti;
 	const struct scmi_shmti_desc *desc;
@@ -911,11 +911,11 @@ static int iter_shmti_process_response(const struct scmi_protocol_handle *ph,
 	shmti->info.sid = le32_to_cpu(desc->id);
 	shmti->flags = le32_to_cpu(desc->flags);
 
-	ret = scmi_telemetry_area_check(ph->dev, "SHMTI",
-					le32_to_cpu(desc->addr_low),
-					le32_to_cpu(desc->addr_high),
-					le32_to_cpu(desc->length),
-					&phys_addr, &len);
+	ret = scmi_telemetry_area_safe_calc(ph->dev, "SHMTI",
+					    le32_to_cpu(desc->addr_low),
+					    le32_to_cpu(desc->addr_high),
+					    le32_to_cpu(desc->length),
+					    &phys_addr, &len);
 	if (ret) {
 		dev_err(ph->dev, "Malformed SHMTI ID:%u. Abort.\n",
 			shmti->info.sid);
