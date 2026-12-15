@@ -1254,7 +1254,6 @@ static void scmi_telemetry_shmti_lines_cleanup(struct telemetry_shmti *shmti)
 	unsigned long idx;
 
 	guard(mutex)(&shmti->lines_mtx);
-	/* Drop all remaining currently unbound lines and their containers */
 	xa_for_each(&shmti->xa_lines, idx, line)
 		__scmi_telemetry_line_put(line);
 
@@ -1443,12 +1442,9 @@ scmi_telemetry_blkts_update_snap(struct telemetry_info *ti,
 
 static inline void scmi_telemetry_line_free(struct telemetry_line *line)
 {
-	void *blob;
-
 	switch (line->type) {
 	case TDCF_BLK_TS_LINE:
-		blob = to_blkts(line);
-		kfree(blob);
+		kfree(to_blkts(line));
 		break;
 	default:
 		WARN_ON(1);
@@ -1541,22 +1537,19 @@ scmi_telemetry_line_init(struct telemetry_shmti *shmti, struct telemetry_line *l
 static struct telemetry_block_ts *
 scmi_telemetry_blkts_create(struct telemetry_shmti *shmti, unsigned long offset)
 {
-	struct telemetry_block_ts *bts;
 	int ret;
 
-	bts = kzalloc_obj(*bts);
+	struct telemetry_block_ts *bts __free(kfree) = kzalloc_obj(*bts);
 	if (!bts)
 		return NULL;
 
 	ret = scmi_telemetry_line_init(shmti, &bts->line, offset, TDCF_BLK_TS_LINE);
-	if (ret) {
-		kfree(bts);
+	if (ret)
 		return NULL;
-	}
 
 	trace_scmi_tlm_collect(0, shmti->info.sid, offset, "SHMTI_NEW_BLKTS");
 
-	return bts;
+	return no_free_ptr(bts);
 }
 
 static struct telemetry_block_ts *
@@ -1624,7 +1617,11 @@ static void scmi_telemetry_tdcf_blkts_parse(struct telemetry_info *ti,
 	scmi_telemetry_blkts_update_snap(ti, bts, bts_payld, snap->magic);
 
 out:
-	/* Drop one refcount on the previous active since we found a new one */
+	/*
+	 * Drop one refcount on previous active to match with the one take
+	 * in creation as no longer need to keep it around for potential new
+	 * users.
+         */
 	if (previous)
 		scmi_telemetry_line_put(&previous->line);
 
@@ -1762,7 +1759,8 @@ static void scmi_telemetry_tdcf_data_parse(struct telemetry_info *ti,
 
 	guard(mutex)(&tde->mtx);
 
-	if (use_blk_ts && !IS_TDE_TS_BLK(tde)) {
+	if ((use_blk_ts && !IS_TDE_TS_BLK(tde)) ||
+	    (!use_blk_ts && IS_TDE_TS_BLK(tde))) {
 		trace_scmi_tlm_access(de_id, "BAD_BLK_TS_TYPE", 0, 0);
 		return;
 	}
@@ -2041,7 +2039,7 @@ scmi_telemetry_shmti_refresh(struct telemetry_shmti *shmti, int *idx)
 }
 
 static inline void
-scmi_telemetry_reset_active_lines(struct telemetry_block_ts **active_bts)
+scmi_telemetry_reset_active_line(struct telemetry_block_ts **active_bts)
 {
 	if (*active_bts) {
 		scmi_telemetry_line_put(&(*active_bts)->line);
@@ -2116,7 +2114,7 @@ static int scmi_telemetry_shmti_scan(struct telemetry_info *ti,
 		qwords -= used_qwords;
 	}
 
-	scmi_telemetry_reset_active_lines(&active_bts);
+	scmi_telemetry_reset_active_line(&active_bts);
 	srcu_read_unlock(&shmti->srcu, idx);
 
 	if (ret)
