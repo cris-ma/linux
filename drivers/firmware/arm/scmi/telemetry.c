@@ -31,6 +31,10 @@
 /* Updated only after ALL the mandatory features for that version are merged */
 #define SCMI_PROTOCOL_SUPPORTED_VERSION		0x10000
 
+/*
+ * Experimentally obtained values that minimize failures on TDCF scan retries
+ * even on slow platforms.
+ */
 #define SCMI_TLM_TDCF_MAX_RETRIES	15
 #define SCMI_TLM_TDCF_RETRY_GAP_US	1234
 
@@ -133,10 +137,6 @@ struct scmi_msg_resp_tlm_update_intrvs {
 
 /* TDCF */
 
-<<<<<<< HEAD
-=======
-#define _I(__a)		(ioread32((void __iomem *)(__a)))
-
 /*
  * Define the behaviour of a SHMTI scan defining what information will
  * be gathered and which Telemetry items can be updated.
@@ -172,8 +172,8 @@ struct tsline {
 #define LINE_DATA_GET(f)				\
 ({							\
 	typeof(f) _f = (f);				\
-	u32 _high = _I(&_f->data_high);			\
-	u32 _low = _I(&_f->data_low);			\
+	u32 _high = ioread32(&_f->data_high);		\
+	u32 _low = ioread32(&_f->data_low);		\
 	u64 _res;					\
 							\
 	_res = (((u64)(_high)) << 32) | (_low);		\
@@ -194,8 +194,8 @@ struct tsline {
 #define LINE_TSTAMP_GET(f)				\
 ({							\
 	typeof(f) _f = (f);				\
-	u32 _high = _I(&_f->ts_high);			\
-	u32 _low = _I(&_f->ts_low);			\
+	u32 _high = ioread32(&_f->ts_high);		\
+	u32 _low = ioread32(&_f->ts_low);		\
 	u64 _res;					\
 							\
 	_res = (((u64)(_high)) << 32) | (_low);		\
@@ -210,7 +210,7 @@ enum tdcf_line_types {
 
 struct payload {
 	__le32 meta;
-#define PAYLD_META(x)		(_I(&((x)->meta)))
+#define PAYLD_META(x)		(ioread32(&((x)->meta)))
 #define PAYLD_META_RAW(x)	(le32_to_cpu((x)->meta))
 #define LINE_TYPE_RAW(m)	(FIELD_GET(GENMASK(7, 4), (m)))
 #define LINE_TYPE(x)		(LINE_TYPE_RAW(PAYLD_META(x)))
@@ -230,7 +230,7 @@ struct payload {
 	};
 };
 
-#define PAYLD_ID(x)	(_I(&(((struct payload __iomem *)(x))->id)))
+#define PAYLD_ID(x)	(ioread32(&(((struct payload __iomem *)(x))->id)))
 #define PAYLD_ID_RAW(x)	(le32_to_cpu((((struct payload *)(x))->id)))
 
 #define LINE_DATA_PAYLD_WORDS						       \
@@ -248,7 +248,6 @@ struct payload {
 #define LINE_LENGTH_BYTES_RAW(m)	((LINE_LENGTH_WORDS_RAW(m)) * sizeof(u32))
 #define LINE_LENGTH_BYTES(x)		(LINE_LENGTH_BYTES_RAW(PAYLD_META(x)))
 
->>>>>>> f8eb27ce94cc (firmware: arm_scmi: Add Telemetry TDCF areas parsing support)
 struct prlg {
 	__le32 sign_start;
 #define SIGNATURE_START	0x5442474E	/* TBGN */
@@ -271,7 +270,7 @@ struct tdcf {
 	unsigned char payld[];
 };
 
-#define QWORDS(_t)	(_I(&(_t)->prlg.num_qwords))
+#define QWORDS(_t)	(ioread32(&(_t)->prlg.num_qwords))
 #define QWORDS_RAW(_t)	(le32_to_cpu((_t)->prlg.num_qwords))
 
 #define SHMTI_MIN_SIZE	(sizeof(struct tdcf) + TDCF_EPLG_SZ)
@@ -279,13 +278,13 @@ struct tdcf {
 #define SHMTI_MAX_SIZE	SZ_64K
 
 #define TDCF_START_SIGNATURE(x)	(ioread32(&((x)->prlg.sign_start)))
-#define TDCF_START_SEQ_GET(x)		(_I(&((x)->prlg.match_start)))
+#define TDCF_START_SEQ_GET(x)		(ioread32(&((x)->prlg.match_start)))
 #define TDCF_START_SEQ_GET_RAW(x)	(le32_to_cpu((x)->prlg.match_start))
 /* TDCF MatchSequence cannot be zero by the SCMI v4.0 Specification */
 #define TDCF_INVALID_MATCH_SEQ	0
 #define IS_BAD_START_SEQ(s)	((s) & 0x1 || (s) == TDCF_INVALID_MATCH_SEQ)
 
-#define TDCF_END_SEQ_GET(e)	(_I(&((e)->match_end)))
+#define TDCF_END_SEQ_GET(e)	(ioread32(&((e)->match_end)))
 #define TDCF_END_SEQ_GET_RAW(e)	(le32_to_cpu((e)->match_end))
 #define TDCF_END_SIGNATURE(e)	(ioread32(&((e)->sign_end)))
 #define	TDCF_BAD_END_SEQ	GENMASK(31, 0)
@@ -1303,7 +1302,7 @@ scmi_telemetry_payld_offset_safe_calc(struct telemetry_shmti *shmti, u32 offs)
 	if (check_add_overflow((__force unsigned long)shmti->base, offs, &p))
 		return IOMEM_ERR_PTR(-EPROTO);
 
-	payld = shmti->base + offs;
+	payld = (__force struct payload __iomem *)p;
 	/* Check line boundary */
 	if (check_add_overflow(offs, LINE_LENGTH_BYTES(payld), &end) ||
 	    end > shmti->info.len - TDCF_EPLG_SZ)
@@ -1313,7 +1312,8 @@ scmi_telemetry_payld_offset_safe_calc(struct telemetry_shmti *shmti, u32 offs)
 }
 
 static u64
-scmi_telemetry_blkts_read(u32 magic, struct telemetry_de *tde)
+scmi_telemetry_blkts_read(u32 magic, struct telemetry_de *tde,
+			  struct payload *bts_payld, struct shmti_snap *snap)
 {
 	lockdep_assert_held(&tde->mtx);
 
@@ -1336,7 +1336,7 @@ scmi_telemetry_line_data_parse(struct telemetry_de *tde, struct shmti_snap *snap
 		*tstamp = 0;
 		if (USE_BLK_TS_RAW(meta)) {
 			/* Read out the actual BLK_TS */
-			*tstamp = scmi_telemetry_blkts_read(magic, tde);
+			*tstamp = scmi_telemetry_blkts_read(magic, tde, NULL, NULL);
 		} else if (LINE_TS_VALID_RAW(meta)) {
 			/*
 			 * Note that LINE_TS_VALID implies HAS_LINE_EXT and that
@@ -1438,7 +1438,7 @@ static void scmi_telemetry_tdcf_data_parse(struct telemetry_info *ti,
 		u32 de_offs;
 		void __iomem *p;
 
-		/* Offest is the same in the SHMTI and in the snapshot indeed */
+		/* Offset is the same in the SHMTI and in the snapshot */
 		de_offs = (void *)payld - (void *)snap->base;
 		/* Validate location before update */
 		p = scmi_telemetry_payld_offset_safe_calc(shmti, de_offs);
