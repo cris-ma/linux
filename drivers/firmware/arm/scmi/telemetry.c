@@ -143,7 +143,7 @@ struct scmi_msg_resp_tlm_update_intrvs {
 	__le32 intervals[];
 };
 
-struct scmi_msg_telemetry_de_enabled_list {
+struct scmi_msg_tlm_de_enabled_list {
 	__le32 index;
 	__le32 flags;
 };
@@ -153,8 +153,10 @@ struct scmi_enabled_de_desc {
 	__le32 mode;
 };
 
-struct scmi_msg_resp_telemetry_de_enabled_list {
+struct scmi_msg_resp_tlm_de_enabled_list {
 	__le32 flags;
+#define DE_ENABLED_NUM_RETURNED(r)	(le32_get_bits((r)->flags, GENMASK(15, 0)))
+#define DE_ENABLED_NUM_REMAINING(r)	(le32_get_bits((r)->flags, GENMASK(31, 16)))
 	struct scmi_enabled_de_desc array[];
 };
 
@@ -175,7 +177,7 @@ struct scmi_msg_resp_tlm_de_config {
 	__le32 blk_ts_offset;
 };
 
-struct scmi_msg_telemetry_config_set {
+struct scmi_msg_tlm_config_set {
 	__le32 group_identifier;
 	__le32 control;
 #define	TELEMETRY_ENABLE_MSK		(BIT(0))
@@ -186,14 +188,13 @@ struct scmi_msg_telemetry_config_set {
 	__le32 sampling_rate;
 };
 
-struct scmi_msg_telemetry_config_get {
+struct scmi_msg_tlm_config_get {
 	__le32 group_identifier;
 	__le32 flags;
-#define TELEMETRY_GET_SELECTOR(x)	(FIELD_PREP(GENMASK(3, 0), (x)))
-#define	TELEMETRY_GET_SELECTOR_ALL	TELEMETRY_GET_SELECTOR(TLM_ALL)
+#define	TELEMETRY_GET_SELECTOR_MSK	GENMASK(3, 0)
 };
 
-struct scmi_msg_resp_telemetry_config_get {
+struct scmi_msg_resp_tlm_config_get {
 	__le32 control;
 	__le32 sampling_rate;
 };
@@ -1083,6 +1084,10 @@ static int iter_de_descr_process_response(const struct scmi_protocol_handle *ph,
 		/* DE not enumerated at this point were created in this call */
 		if (enumerated)
 			scmi_telemetry_free_tde_put(ti, tde);
+		else if (!tde->de.tstamp_support && tde->de.tstamp_enabled)
+			/* Clear any global state possibly enabled at boot-on */
+			scmi_telemetry_de_state_update(ti, ENA_TSTAMP,
+						       &tde->de.tstamp_enabled, false);
 		return ret;
 	}
 
@@ -1121,8 +1126,8 @@ static int scmi_telemetry_config_lookup(struct telemetry_info *ti,
 					unsigned int *active_update_interval)
 {
 	const struct scmi_protocol_handle *ph = ti->ph;
-	struct scmi_msg_telemetry_config_get *msg;
-	struct scmi_msg_resp_telemetry_config_get *resp;
+	struct scmi_msg_tlm_config_get *msg;
+	struct scmi_msg_resp_tlm_config_get *resp;
 	struct scmi_xfer *t;
 	int ret;
 
@@ -1134,12 +1139,13 @@ static int scmi_telemetry_config_lookup(struct telemetry_info *ti,
 	msg = t->tx.buf;
 	msg->group_identifier = SCMI_TLM_GRP_INVALID;
 
-	msg->flags = cpu_to_le32(TELEMETRY_GET_SELECTOR_ALL);
+	msg->flags = cpu_to_le32(FIELD_PREP(TELEMETRY_GET_SELECTOR_MSK,
+					    TELEMETRY_SELECTOR_ALL));
 
 	resp = t->rx.buf;
 	ret = ph->xops->do_xfer(ph, t);
 	if (!ret) {
-		*enabled = le32_get_bits(resp->control, TELEMETRY_ENABLE);
+		*enabled = le32_get_bits(resp->control, TELEMETRY_ENABLE_MSK);
 		*active_update_interval =
 			SCMI_TLM_GET_UPDATE_INTERVAL(le32_to_cpu(resp->sampling_rate));
 	}
@@ -1153,7 +1159,7 @@ static void iter_enabled_list_prepare_message(void *message,
 					      unsigned int desc_index,
 					      const void *priv)
 {
-	struct scmi_msg_telemetry_de_enabled_list *msg = message;
+	struct scmi_msg_tlm_de_enabled_list *msg = message;
 
 	msg->index = cpu_to_le32(desc_index);
 	msg->flags = 0;
@@ -1162,10 +1168,10 @@ static void iter_enabled_list_prepare_message(void *message,
 static int iter_enabled_list_update_state(struct scmi_iterator_state *st,
 					  const void *response, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_de_enabled_list *r = response;
+	const struct scmi_msg_resp_tlm_de_enabled_list *r = response;
 
-	st->num_returned = le32_get_bits(r->flags, GENMASK(15, 0));
-	st->num_remaining = le32_get_bits(r->flags, GENMASK(31, 16));
+	st->num_returned = DE_ENABLED_NUM_RETURNED(r);
+	st->num_remaining = DE_ENABLED_NUM_REMAINING(r);
 
 	if (st->rx_len < (sizeof(*r) + sizeof(r->array[0]) * st->num_returned))
 		return -EINVAL;
@@ -1185,7 +1191,7 @@ iter_enabled_list_process_response(const struct scmi_protocol_handle *ph,
 				   const void *response,
 				   struct scmi_iterator_state *st, void *priv)
 {
-	const struct scmi_msg_resp_telemetry_de_enabled_list *r = response;
+	const struct scmi_msg_resp_tlm_de_enabled_list *r = response;
 	const struct scmi_enabled_de_desc *desc;
 	struct telemetry_info *ti = priv;
 	struct telemetry_de *tde;
@@ -1211,7 +1217,7 @@ iter_enabled_list_process_response(const struct scmi_protocol_handle *ph,
 	/*
 	 * Guessing that, if a DE is reported as enabled with timestamp, it has
 	 * to support timestamp: NOTE THAT the timestamp type (tde->ts_type) can
-	 * ONLY be discovered later by  DE_DESCRIPTION.
+	 * ONLY be discovered later by DE_DESCRIPTION.
 	 */
 	tde->de.tstamp_support = tde->de.tstamp_enabled;
 
@@ -3468,7 +3474,7 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 				    const unsigned int *update_interval)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
-	struct scmi_msg_telemetry_config_set *msg;
+	struct scmi_msg_tlm_config_set *msg;
 	bool tlm_enable, *current_state;
 	unsigned int *active_update_interval;
 	struct scmi_xfer *t;
