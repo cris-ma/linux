@@ -2405,6 +2405,7 @@ static int scmi_telemetry_resources_alloc(struct telemetry_info *ti)
 	}
 
 	INIT_LIST_HEAD(&ti->fcs_des);
+	mutex_init(&ti->uuids_mtx);
 	hash_init(ti->uuids_ht);
 
 	ti->shmti = no_free_ptr(shmtis);
@@ -2611,7 +2612,6 @@ static int scmi_telemetry_instance_init(struct telemetry_info *ti)
 		return -ENOMEM;
 	}
 
-	mutex_init(&ti->uuids_mtx);
 	/* Expose new UUID pointer */
 	scoped_guard(mutex, &ti->uuids_mtx) {
 		rcu_assign_pointer(ti->info.uuids, cur_uuids);
