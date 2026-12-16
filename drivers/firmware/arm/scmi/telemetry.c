@@ -3213,7 +3213,7 @@ static void scmi_telemetry_scan_update(struct telemetry_info *ti)
 		return;
 
 	/* Need to enumerate resources to access fastchannels */
-	ti->res_get(ti);
+	scmi_telemetry_resources_get(ti->ph);
 	list_for_each_entry(tde, &ti->fcs_des, item) {
 		struct scmi_telemetry_de_sample sample = {};
 
@@ -3520,7 +3520,7 @@ static int scmi_telemetry_de_data_read(const struct scmi_protocol_handle *ph,
 	if (!ti->info.enabled || !sample)
 		return -ENODATA;
 
-	ti->res_get(ti);
+	scmi_telemetry_resources_get(ph);
 	de = xa_load(&ti->xa_des, sample->id);
 	if (!de)
 		return -ENOENT;
@@ -3532,13 +3532,13 @@ static int
 scmi_telemetry_samples_collect(struct telemetry_info *ti, unsigned int *num_samples,
 			       struct scmi_telemetry_de_sample *samples)
 {
-	struct scmi_telemetry_res_info *rinfo;
+	const struct scmi_telemetry_res_info *rinfo;
 	unsigned int max_samples;
 
 	max_samples = *num_samples;
 	*num_samples = 0;
 
-	rinfo = ti->res_get(ti);
+	rinfo = scmi_telemetry_resources_get(ti->ph);
 	for (int i = 0; i < rinfo->num_des; i++) {
 		struct telemetry_de *tde = to_tde(rinfo->des[i]);
 
