@@ -3081,9 +3081,9 @@ static void scmi_telemetry_group_state_update(struct telemetry_info *ti,
 					      struct scmi_telemetry_group *grp,
 					      const bool *enable, const bool *tstamp)
 {
-	struct scmi_telemetry_res_info *rinfo;
+	const struct scmi_telemetry_res_info *rinfo;
 
-	rinfo = ti->res_get(ti);
+	rinfo = scmi_telemetry_resources_get(ti->ph);
 	for (int i = 0; i < grp->info->num_des; i++) {
 		struct scmi_telemetry_de *de = rinfo->des[grp->des[i]];
 
@@ -3101,9 +3101,9 @@ static void scmi_telemetry_group_state_update(struct telemetry_info *ti,
 static void scmi_telemetry_group_disable(struct telemetry_info *ti,
 					 struct scmi_telemetry_group *grp)
 {
-	struct scmi_telemetry_res_info *rinfo;
+	const struct scmi_telemetry_res_info *rinfo;
 
-	rinfo = ti->res_get(ti);
+	rinfo = scmi_telemetry_resources_get(ti->ph);
 	/*
 	 * Unlink the related BLK_TS/UUID lines of DEs composing the group
 	 * and invalidate SHMTI reference.
@@ -3835,7 +3835,7 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_msg_tlm_config_set *msg;
 	bool tlm_enable, *current_state, is_group;
-	struct scmi_telemetry_res_info *rinfo;
+	const struct scmi_telemetry_res_info *rinfo;
 	unsigned int *active_update_interval;
 	struct scmi_xfer *t;
 	__le32 interval;
@@ -3850,7 +3850,7 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 
 	is_group = res_id != SCMI_TLM_GRP_INVALID;
 	if (is_group) {
-		rinfo = ti->res_get(ti);
+		rinfo = scmi_telemetry_resources_get(ph);
 
 		if (res_id >= rinfo->num_groups ||
 		    !ti->info.per_group_config_support)
