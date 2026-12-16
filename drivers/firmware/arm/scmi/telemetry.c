@@ -2996,7 +2996,7 @@ static int scmi_telemetry_state_get(const struct scmi_protocol_handle *ph,
 	/* Initialize default return values */
 	scmi_telemetry_tde_location_update(NULL, sid, offset, uuid);
 
-	ti->res_get(ti);
+	scmi_telemetry_resources_get(ph);
 	if (!id) {
 		guard(mutex)(&ti->des_enabled_mtx);
 		/* Returning the all_des_* state */
@@ -3030,7 +3030,7 @@ static int scmi_telemetry_state_set(const struct scmi_protocol_handle *ph,
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_telemetry_de *de;
 
-	ti->res_get(ti);
+	scmi_telemetry_resources_get(ph);
 	de = xa_load(&ti->xa_des, id);
 	if (!de)
 		return -ENODEV;
