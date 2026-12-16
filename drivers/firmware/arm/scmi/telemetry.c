@@ -4361,10 +4361,10 @@ scmi_telemetry_msg_payld_process(struct telemetry_info *ti,
 				 unsigned int num_dwords, __le32 *dwords,
 				 size_t payld_bytes, bool cacheable)
 {
-	struct scmi_telemetry_res_info *rinfo;
+	const struct scmi_telemetry_res_info *rinfo;
 	u32 next = 0;
 
-	rinfo = ti->res_get(ti);
+	rinfo = scmi_telemetry_resources_get(ti->ph);
 	if (!rinfo->fully_enumerated) {
 		dev_warn_once(ti->ph->dev,
 			      "Cannot process DEs in message payload. Drop.\n");
