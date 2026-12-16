@@ -958,6 +958,13 @@ struct scmi_telemetry_info {
 	bool enabled;
 };
 
+struct scmi_telemetry_de_sample {
+	unsigned int id;
+	unsigned int pad;
+	unsigned long long tstamp;
+	unsigned long long val;
+};
+
 /**
  * struct scmi_telemetry_proto_ops - represents the various operations provided
  *	by SCMI Telemetry Protocol
@@ -970,6 +977,10 @@ struct scmi_telemetry_info {
  * @state_set: enable/disable the specific DE with or without timestamps.
  * @collection_configure: choose a sampling rate and enable SHMTI/FC sampling
  *			  for on demand collection via @de_data_read.
+ * @de_data_read: on-demand read of a single DE and related optional timestamp:
+ *		  the value will be retrieved at the proper SHMTI offset OR
+ *		  from the dedicated FC area (if supported by that DE).
+ * @des_bulk_read: on-demand read of all the currently enabled DEs.
  */
 struct scmi_telemetry_proto_ops {
 	const struct scmi_telemetry_info *(*info_get)
@@ -987,6 +998,11 @@ struct scmi_telemetry_proto_ops {
 	int (*collection_configure)(const struct scmi_protocol_handle *ph,
 				    const bool *enable,
 				    const unsigned int *update_interval);
+	int __must_check (*de_data_read)(const struct scmi_protocol_handle *ph,
+					 struct scmi_telemetry_de_sample *sample);
+	int __must_check (*des_bulk_read)(const struct scmi_protocol_handle *ph,
+					  unsigned int *num_samples,
+					  struct scmi_telemetry_de_sample *samples);
 };
 
 /**
