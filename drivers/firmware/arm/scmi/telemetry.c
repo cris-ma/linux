@@ -200,7 +200,7 @@ struct scmi_msg_tlm_config_set {
 	__le32 sampling_rate;
 };
 
-struct scmi_msg_resp_telemetry_reading_complete {
+struct scmi_msg_resp_tlm_reading_complete {
 	__le32 num_dwords;
 	__le32 array[] __counted_by_le(num_dwords);
 };
@@ -4471,7 +4471,7 @@ static int scmi_telemetry_des_sample_get(const struct scmi_protocol_handle *ph,
 	 * scmi_telemetry_msg_payld_process.
 	 */
 	if (!ret || ret == -EBADMSG) {
-		struct scmi_msg_resp_telemetry_reading_complete *r = t->rx.buf;
+		struct scmi_msg_resp_tlm_reading_complete *r = t->rx.buf;
 		u32 num_dwords;
 
 		if (ret == -EBADMSG)
