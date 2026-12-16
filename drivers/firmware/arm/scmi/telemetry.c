@@ -141,7 +141,7 @@ struct scmi_msg_resp_tlm_update_intrvs {
 	__le32 intervals[];
 };
 
-struct scmi_msg_telemetry_de_configure {
+struct scmi_msg_tlm_de_config {
 	__le32 identifier;
 	__le32 flags;
 #define CFG_ENABLE_NO_TSTAMP	BIT(0)
@@ -150,7 +150,7 @@ struct scmi_msg_telemetry_de_configure {
 #define CFG_DISABLE_ONE		0x0
 };
 
-struct scmi_msg_resp_telemetry_de_configure {
+struct scmi_msg_resp_tlm_de_config {
 	__le32 shmti_id;
 #define SHMTI_ID_INVALID	GENMASK(31, 0)
 #define IS_SHMTI_ID_VALID(x)	((x) != SHMTI_ID_INVALID)
@@ -2250,23 +2250,6 @@ static int scmi_telemetry_tdcf_line_parse(struct telemetry_info *ti,
 	return used_qwords;
 }
 
-static inline ssize_t
-scmi_telemetry_shmti_overflow(void __iomem *base, void __iomem *eplg,
-			      void __iomem *next)
-{
-	ssize_t len;
-
-	/* Is payld->meta accessible and within usable TDCF space ? */
-	if (next < base + sizeof(struct tdcf) || next + sizeof(u32) > eplg)
-		return -EOVERFLOW;
-
-	len = LINE_LENGTH_BYTES((struct payload __iomem *)next);
-	if (next + len > eplg)
-		return -EOVERFLOW;
-
-	return len;
-}
-
 static inline struct tdcf *snap_tdcf(struct shmti_snap *s)
 {
 	return (struct tdcf *)s->base;
@@ -2480,36 +2463,27 @@ scmi_telemetry_blkts_payld_locate(struct device *dev,
 	if (!bts_offs)
 		return IOMEM_ERR_PTR(-EINVAL);
 
-	if (*bts_offs &&
-	    check_add_overflow((__force unsigned long)shmti->base, *bts_offs,
-			       (__force unsigned long *)&bts_payld))
+	if (*bts_offs) {
+		bts_payld = scmi_telemetry_payld_offset_safe_calc(shmti, *bts_offs);
+		if (IS_ERR(bts_payld))
+			trace_scmi_tlm_access(de_id, "BLK_TS_OFFSET_MALFORMED", 0, 0);
+		return bts_payld;
+	}
+
+	dev_warn_once(dev, "Received BLK_TS with zero offset.\n");
+	trace_scmi_tlm_access(de_id, "BLKTS_WITH_ZERO_OFFSET", 0, 0);
+
+	/*
+	 * Find the BLK_TS immediately preceding this DE payld by
+	 * scanning.
+	 */
+	bts_payld = scmi_telemetry_nearest_line_by_type(shmti, payld,
+							TDCF_BLK_TS_LINE);
+	if (WARN_ON(!bts_payld))
 		return IOMEM_ERR_PTR(-EPROTO);
 
-	/* Check SHMTI overflow on returned offset */
-	if (bts_payld) {
-		ssize_t ret = scmi_telemetry_shmti_overflow(shmti->base,
-							    SHMTI_EPLG(shmti),
-							    bts_payld);
-		if (ret < 0) {
-			trace_scmi_tlm_access(de_id, "SHMTI_OVERFLOW", 0, 0);
-			return IOMEM_ERR_PTR(ret);
-		}
-	} else {
-		dev_warn_once(dev, "Received BLK_TS with zero offset.\n");
-		trace_scmi_tlm_access(de_id, "BLKTS_WITH_ZERO_OFFSET", 0, 0);
-
-		/*
-		 * Find the BLK_TS immediately preceding this DE payld by
-		 * scanning.
-		 */
-		bts_payld = scmi_telemetry_nearest_line_by_type(shmti, payld,
-								TDCF_BLK_TS_LINE);
-		if (WARN_ON(!bts_payld))
-			return IOMEM_ERR_PTR(-EPROTO);
-
-		/* Calculate offset of found blkts */
-		*bts_offs = (void __iomem *)bts_payld - shmti->base;
-	}
+	/* Calculate offset of found blkts */
+	*bts_offs = (void __iomem *)bts_payld - shmti->base;
 
 	return bts_payld;
 }
@@ -2755,7 +2729,7 @@ scmi_telemetry_state_set_tde_resp(struct telemetry_info *ti,
 static int
 scmi_telemetry_tde_state_set_resp_process(struct telemetry_info *ti,
 					  struct scmi_telemetry_de *de,
-					  struct scmi_msg_resp_telemetry_de_configure *r)
+					  struct scmi_msg_resp_tlm_de_config *r)
 {
 	u32 sid = le32_to_cpu(r->shmti_id);
 
@@ -2774,10 +2748,13 @@ scmi_telemetry_tde_state_set_resp_process(struct telemetry_info *ti,
 		u32 de_offs, bts_offs;
 
 		/* Platform does NOT support returning this information or a
-		 * NON SHMTI based DE was enabled: in any case nothing to do.
+		 * NON SHMTI based DE was enabled: in any case nothing to do
+		 * beside invalidating cache.
 		 */
-		if (!IS_SHMTI_ID_VALID(sid))
+		if (!IS_SHMTI_ID_VALID(sid)) {
+			scmi_telemetry_tde_cache_invalidate(to_tde(de));
 			return 0;
+		}
 
 		if (sid >= ti->num_shmti)
 			return -EPROTO;
@@ -2870,7 +2847,7 @@ scmi_telemetry_remote_state_update_needed(struct telemetry_info *ti,
 }
 
 static inline void
-scmi_telemetry_state_message_prepare(struct scmi_msg_telemetry_de_configure *msg,
+scmi_telemetry_state_message_prepare(struct scmi_msg_tlm_de_config *msg,
 				     unsigned int id, const bool *enable, bool *enabled_state,
 				     const bool *tstamp, bool *tstamp_enabled_state)
 {
@@ -2915,8 +2892,8 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 					struct scmi_telemetry_de *de,
 					u32 *sid, u32 *offset, uuid_t *uuid)
 {
-	struct scmi_msg_resp_telemetry_de_configure *resp;
-	struct scmi_msg_telemetry_de_configure *msg;
+	struct scmi_msg_resp_tlm_de_config *resp;
+	struct scmi_msg_tlm_de_config *msg;
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct telemetry_de *tde = to_tde(de);
 	struct scmi_xfer *t;
@@ -2975,9 +2952,27 @@ static int scmi_telemetry_tde_state_set(const struct scmi_protocol_handle *ph,
 	return ret;
 }
 
+/**
+ * scmi_telemetry_state_get  - Helper to get the states of one or all DEs
+ *
+ * @ph: A reference to the protocol instance handle.
+ * @id: An optional reference to the DE ID to act upon. When this is NULL the
+ *	request will return the cumulative state of all the defined DEs:
+ *	@enabled will be true if all the defined DEs are currently enabled,
+ *	while @tstamp_enabled will return true if all of the DEs that support
+ *	a timestamp have their timestamp enabled.
+ * @enabled: An output parameter to report the enabled state
+ * @tstamp_enabled: An output parameter to report the timestamp enabled state
+ * @sid: An optional output parameter to report the DE location SID
+ * @offset: An optional output parameter to report the DE location OFFSET
+ * @uuid: An optional output parameter to report the UUID associated
+ *	  with this DE
+ *
+ * Return: 0 in Success, errno otherwise
+ */
 static int scmi_telemetry_state_get(const struct scmi_protocol_handle *ph,
 				    const u32 *id, bool *enabled, bool *tstamp_enabled,
-				    u32 *sid, u32 *offset, uuid_t  *uuid)
+				    u32 *sid, u32 *offset, uuid_t *uuid)
 {
 	struct telemetry_info *ti = ph->get_priv(ph);
 	struct scmi_telemetry_de *de;
@@ -2985,6 +2980,9 @@ static int scmi_telemetry_state_get(const struct scmi_protocol_handle *ph,
 
 	if (!enabled || !tstamp_enabled)
 		return -EINVAL;
+
+	/* Initialize default return values */
+	scmi_telemetry_tde_location_update(NULL, sid, offset, uuid);
 
 	ti->res_get(ti);
 	if (!id) {
