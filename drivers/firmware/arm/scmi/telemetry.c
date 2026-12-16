@@ -161,15 +161,11 @@ struct scmi_msg_resp_tlm_de_config {
 struct scmi_msg_telemetry_config_set {
 	__le32 group_identifier;
 	__le32 control;
-#define TELEMETRY_ENABLE		(BIT(0))
-#define TELEMETRY_MODE			GENMASK(4, 1)
-#define TELEMETRY_MODE_SET(x)		(FIELD_PREP(TELEMETRY_MODE, (x)))
-#define	TLM_ONDEMAND			(0)
-#define TELEMETRY_MODE_ONDEMAND		TELEMETRY_MODE_SET(TLM_ONDEMAND)
-
-#define TLM_ALL				(2)
-#define TELEMETRY_SET_SELECTOR(x)	(FIELD_PREP(GENMASK(8, 5), (x)))
-#define	TELEMETRY_SET_SELECTOR_ALL	TELEMETRY_SET_SELECTOR(TLM_ALL)
+#define	TELEMETRY_ENABLE_MSK		(BIT(0))
+#define	TELEMETRY_MODE_MSK		GENMASK(4, 1)
+#define	TELEMETRY_SELECTOR_MSK		GENMASK(8, 5)
+#define	TELEMETRY_MODE_ONDEMAND		(0)
+#define	TELEMETRY_SELECTOR_ALL		(2)
 	__le32 sampling_rate;
 };
 
@@ -3084,18 +3080,19 @@ scmi_telemetry_collection_configure(const struct scmi_protocol_handle *ph,
 	if (ret)
 		return ret;
 
-	if (!update_interval)
-		interval = cpu_to_le32(*active_update_interval);
-	else
+	if (update_interval)
 		interval = cpu_to_le32(*update_interval);
+	else
+		interval = cpu_to_le32(*active_update_interval);
 
 	tlm_enable = enable ? *enable : *current_state;
 
 	msg = t->tx.buf;
 	msg->group_identifier = SCMI_TLM_GRP_INVALID;
-	control = tlm_enable ? TELEMETRY_ENABLE : 0;
-	control |= TELEMETRY_SET_SELECTOR_ALL;
-	control |= TELEMETRY_MODE_ONDEMAND;
+	control = FIELD_PREP(TELEMETRY_ENABLE_MSK, tlm_enable ? 1 : 0) |
+		  FIELD_PREP(TELEMETRY_MODE_MSK, TELEMETRY_MODE_ONDEMAND) |
+		  FIELD_PREP(TELEMETRY_SELECTOR_MSK, TELEMETRY_SELECTOR_ALL);
+
 	msg->control = cpu_to_le32(control);
 	msg->sampling_rate = interval;
 	ret = ph->xops->do_xfer(ph, t);
