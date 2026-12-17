@@ -1423,7 +1423,9 @@ static void scmi_telemetry_tdcf_data_parse(struct telemetry_info *ti,
 	guard(mutex)(&tde->mtx);
 
 	if (tde->de.fc_support) {
-		dev_err(dev, "Found FastChannel DE while parsing a SHMTI.\n");
+		dev_err(dev,
+			FW_BUG "Found FastChannel DE 0x%08X while parsing a SHMTI.\n",
+			de_id);
 		trace_scmi_tlm_access(de_id, "DE_INVALID_FC_ON_SHMTI", 0, 0);
 		return;
 	}
