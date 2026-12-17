@@ -2100,6 +2100,18 @@ static void scmi_telemetry_tdcf_data_parse(struct telemetry_info *ti,
 
 	guard(mutex)(&tde->mtx);
 
+	/*
+	 * When a DE is disabled, its TDCF entry is marked DATA_INVALID
+	 * platform-side, and TDCF line parsing code generally skips such
+	 * invalid lines so we that we dont even get here.
+	 *
+	 * Anyway reads and configuration requests can race with each other
+	 * so we could end up here trying to read a DE that has just been
+	 * disabled.
+	 */
+	if (!tde->de.enabled)
+		return;
+
 	if ((use_blk_ts && !IS_TDE_TS_BLK(tde)) ||
 	    (!use_blk_ts && IS_TDE_TS_BLK(tde))) {
 		trace_scmi_tlm_access(de_id, "BAD_BLK_TS_TYPE", 0, 0);
