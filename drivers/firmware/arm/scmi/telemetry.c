@@ -715,7 +715,7 @@ scmi_telemetry_tde_cache_update(struct telemetry_de *tde,
 	tde->last_magic = magic ? *magic : TDCF_BAD_END_SEQ;
 	tde->last_val = sample->val;
 	tde->last_ts = scmi_tde_has_tstamp(tde) ? sample->tstamp : 0;
-	/* Update returned value too */
+	/* Update returned value too, so as to clear stale tstamp on disabled DE */
 	sample->tstamp = tde->last_ts;
 
 	trace_scmi_tlm_collect(tde->last_ts, tde->de.info->id,
@@ -729,16 +729,15 @@ scmi_telemetry_tde_cache_lookup(struct telemetry_de *tde,
 {
 	lockdep_assert_held(&tde->mtx);
 
-	/*
-	 * Bailout without providing any sample when the cache is
-	 * stale, i.e. last_magic < *magic
-	 */
+	/* Bailout without providing any sample when the cache is stale */
 	if (magic && scmi_telemetry_tde_cache_stale(tde, *magic))
 		return -EAGAIN;
 
-	sample->id = tde->de.info->id;
-	sample->val = tde->last_val;
-	sample->tstamp = tde->last_ts;
+	*sample = (struct scmi_telemetry_de_sample) {
+		.id = tde->de.info->id,
+		.val = tde->last_val,
+		.tstamp = tde->last_ts,
+	};
 
 	trace_scmi_tlm_collect(sample->tstamp, sample->id,
 			       sample->val, "CACHED_DE_READ");
@@ -3204,9 +3203,9 @@ static void scmi_telemetry_scan_update(struct telemetry_info *ti)
 
 		ret = scmi_telemetry_shmti_scan(ti, id, SCAN_LOOKUP);
 		if (ret)
-			dev_warn(ti->ph->dev,
-				 "Failed update-scan of SHMTI ID:%d - ret:%d\n",
-				 id, ret);
+			dev_warn_ratelimited(ti->ph->dev,
+					     "Failed update-scan of SHMTI ID:%d - ret:%d\n",
+					     id, ret);
 	}
 
 	if (!ti->info.fc_support)
